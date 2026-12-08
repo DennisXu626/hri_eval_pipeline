@@ -47,6 +47,8 @@ class MockForkHandoverEnv:
                     return self._rejected(action, "Fork pickup requires the reset pose.")
                 self._phase = "pickup"
             case "present_handle":
+                if self._phase == "present_handle":
+                    return self._rejected(action, "Fork handle is already presented.")
                 if self._phase != "pickup":
                     return self._rejected(action, "Pick up the fork before presenting it.")
                 self._phase = "present_handle"
