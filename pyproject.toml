@@ -1,0 +1,9 @@
+[project]
+name = "hri_eval_pipeline"
+version = "0.1.0"
+description = "Lightweight multimodal robot control demo pipeline"
+requires-python = ">=3.11"
+dependencies = ["Pillow>=10.0"]
+
+[tool.setuptools]
+py-modules = ["contracts", "mock_env", "agents", "runner"]

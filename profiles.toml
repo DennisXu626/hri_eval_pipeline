@@ -1,0 +1,37 @@
+# Select a profile with --agent NAME. Constructor arguments follow "class".
+# An optional evaluator is a function or a no-arg class with evaluate(trajectory).
+# evaluator = "my_benchmark_adapter:evaluate"
+
+[agents.dummy]
+class = "agents:DummyAgent"
+
+[agents.gpt]
+class = "agents:OpenAICompatibleVLMAgent"
+model = "gpt-4o"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+
+# Use a vision-capable model available to your account or server.
+[agents.gemini]
+class = "agents:OpenAICompatibleVLMAgent"
+model = "gemini-2.5-flash"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+api_key_env = "GEMINI_API_KEY"
+
+[agents.claude]
+class = "agents:OpenAICompatibleVLMAgent"
+model = "claude-sonnet-4-6"
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[agents.local_vllm]
+class = "agents:OpenAICompatibleVLMAgent"
+model = "Qwen/Qwen2.5-VL-3B-Instruct"
+base_url = "http://127.0.0.1:8000/v1"
+api_key_env = "" # Omit Authorization on the default local server.
+
+# [agents.custom_local]
+# class = "my_policy:LocalAgent"
+
+[envs.mock]
+class = "mock_env:MockForkHandoverEnv"
