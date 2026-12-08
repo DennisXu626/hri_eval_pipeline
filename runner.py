@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from PIL import Image
+
 from agents import (
     MAX_RAW_CHARS, AgentProviderError, OpenAICompatibleVLMAgent, _AdapterProviderError,
     _redact_credential, load_class,
@@ -23,6 +25,29 @@ def save_observation(episode_dir: Path, index: int, observation: Observation) ->
     frame = f"frames/{index:03d}_robot_head.png"
     (episode_dir / frame).write_bytes(observation.rgb["robot_head"])
     return {"frames": {"robot_head": frame}, "public_state": observation.public_state_dict()}
+
+
+def save_replay_gif(episode_dir: Path) -> str | None:
+    frame_paths = sorted((episode_dir / "frames").glob("*_robot_head.png"))
+    if not frame_paths:
+        return None
+    images = []
+    try:
+        for path in frame_paths:
+            with Image.open(path) as img:
+                images.append(img.convert("RGB"))
+        gif_name = "episode.gif"
+        images[0].save(
+            episode_dir / gif_name,
+            save_all=True,
+            append_images=images[1:],
+            duration=750,
+            loop=0,
+        )
+        return gif_name
+    finally:
+        for img in images:
+            img.close()
 
 
 def _redact_env_info(value, api_key: str | None):
@@ -144,6 +169,7 @@ def run_episode(
             "env_result": env_info,
         })
 
+    replay_gif = save_replay_gif(episode_dir)
     episode = {
         "seed": seed,
         "directory": episode_dir.name,
@@ -151,6 +177,7 @@ def run_episode(
         "steps": steps,
         "env_success": env_info.get("success"),
         "env_info": env_info,
+        "replay_gif": replay_gif,
         "error": error,
     }
     if evaluator is not None:

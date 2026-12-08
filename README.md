@@ -40,8 +40,8 @@ server's URL and model ID. Provider compatibility details are available in the
 and [vLLM](https://docs.vllm.ai/en/stable/features/multimodal_inputs/) docs.
 
 The hosted adapter sends the actual PNG in each request. Its default timeout
-is 60 s and its output cap is 300 tokens. Set `timeout_s` or `max_tokens` in
-the profile to override them. Each decision makes one request.
+is 60 s, output cap is 300 tokens, and transient network drops retry up to 2 times.
+Set `timeout_s`, `max_tokens`, or `max_retries` in the profile to override them.
 
 Save a local policy as `my_policy.py` and enable the `custom_local` profile:
 
@@ -64,8 +64,8 @@ An action contains `skill` and optional string fields `say` and `cue`.
 ## 查看结果 · Run artifacts
 
 Each run creates an `outputs/<run_id>/summary.json` and an episode directory
-per seed. An episode contains `trajectory.jsonl` and `frames/`, starting with
-`000_robot_head.png`. Reset, each decision, and terminal state are recorded.
+per seed. An episode contains `trajectory.jsonl`, an animated replay `episode.gif`,
+and `frames/`, starting with `000_robot_head.png`. Reset, each decision, and terminal state are recorded.
 Frame paths are relative to the episode directory. Decisions include the input
 state, next observation when a step occurs, bounded model reply, parsed action,
 status, reason, simulation times, and the environment's `info`.

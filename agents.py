@@ -5,6 +5,7 @@ import importlib
 import json
 import math
 import os
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from http.client import HTTPException
@@ -95,17 +96,25 @@ class OpenAICompatibleVLMAgent:
         api_key_env: str = "OPENAI_API_KEY",
         timeout_s: float = 60,
         max_tokens: int = 300,
+        max_retries: int = 2,
+        retry_backoff_s: float = 1.0,
         transport: Callable[[Request, float], bytes] | None = None,
     ):
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise _AdapterProviderError("Provider timeout must be positive and finite.")
         if type(max_tokens) is not int or max_tokens <= 0:
             raise _AdapterProviderError("Provider max_tokens must be a positive integer.")
+        if type(max_retries) is not int or max_retries < 0:
+            raise _AdapterProviderError("Provider max_retries must be a non-negative integer.")
+        if not math.isfinite(retry_backoff_s) or retry_backoff_s < 0:
+            raise _AdapterProviderError("Provider retry_backoff_s must be non-negative and finite.")
         self.model = model
         self._url = f"{base_url.rstrip('/')}/chat/completions"
         self._api_key = _resolve_api_key(api_key_env)
         self._timeout_s = timeout_s
         self._max_tokens = max_tokens
+        self._max_retries = max_retries
+        self._retry_backoff_s = retry_backoff_s
         self._transport = transport if transport is not None else _http_transport
         self.last_raw_response: str | None = None
         self.last_usage: dict[str, int] | None = None
@@ -125,26 +134,37 @@ class OpenAICompatibleVLMAgent:
             ]}],
             "max_tokens": self._max_tokens,
         }
-        headers = {"Content-Type": "application/json", "User-Agent": "hri-eval-pipeline/0.1"}
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "hri-eval-pipeline/0.1",
+            "Connection": "close",
+        }
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
 
-        try:
-            request = Request(
-                self._url, json.dumps(payload).encode("utf-8"), headers, method="POST",
-            )
-            body = self._transport(request, self._timeout_s)
-        except HTTPError as exc:
-            code = exc.code
-            if type(code) is int and 100 <= code <= 599:
-                raise _AdapterProviderError(f"Provider returned HTTP {code}.") from None
-            raise _AdapterProviderError("Provider returned an HTTP error.") from None
-        except (OSError, HTTPException) as exc:
-            raise _AdapterProviderError(
-                f"Provider connection failed or timed out ({type(exc).__name__})."
-            ) from None
-        except Exception as exc:
-            raise _AdapterProviderError(f"Provider request failed ({type(exc).__name__}).") from None
+        body = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                request = Request(
+                    self._url, json.dumps(payload).encode("utf-8"), headers, method="POST",
+                )
+                body = self._transport(request, self._timeout_s)
+                break
+            except HTTPError as exc:
+                code = exc.code
+                if type(code) is int and 100 <= code <= 599:
+                    raise _AdapterProviderError(f"Provider returned HTTP {code}.") from None
+                raise _AdapterProviderError("Provider returned an HTTP error.") from None
+            except (OSError, HTTPException) as exc:
+                if attempt < self._max_retries:
+                    if self._retry_backoff_s > 0:
+                        time.sleep(self._retry_backoff_s * (attempt + 1))
+                    continue
+                raise _AdapterProviderError(
+                    f"Provider connection failed or timed out ({type(exc).__name__})."
+                ) from None
+            except Exception as exc:
+                raise _AdapterProviderError(f"Provider request failed ({type(exc).__name__}).") from None
 
         if not isinstance(body, bytes) or len(body) > MAX_RESPONSE_BYTES:
             raise _AdapterProviderError("Invalid or oversized provider response body.")

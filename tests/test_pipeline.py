@@ -385,12 +385,26 @@ api_key_env = "HRI_TEST_API_KEY"
 
     def test_transport_failures_log_only_exception_class(self):
         for exception_type in (URLError, TimeoutError, OSError, HTTPException, ValueError):
-            with self.subTest(exception=exception_type.__name__):
+            with self.subTest(exception=exception_type.__name__), patch("agents.time.sleep"):
                 transport = Mock(side_effect=exception_type(f"Bearer {FAKE_KEY}"))
                 code, summary, _, _ = self.run_vlm(transport)
                 episode, = summary["episodes"]
                 self.assertEqual((code, episode["status"], episode["steps"]), (1, "provider_error", 0))
                 self.assertIn(f"({exception_type.__name__})", episode["error"])
+
+    def test_transient_network_retry_recovers(self):
+        observation = MockForkHandoverEnv().reset()
+        transport = Mock(side_effect=[
+            HTTPException("RemoteDisconnected"),
+            br'{"choices":[{"message":{"content":"{\"skill\":\"pickup\"}"}}]}',
+        ])
+        with patch("agents.time.sleep") as sleep_mock:
+            agent = OpenAICompatibleVLMAgent(
+                "test-vision", api_key_env="", max_retries=2, retry_backoff_s=0.5, transport=transport,
+            )
+            self.assertEqual(agent.act(observation), Action("pickup"))
+        self.assertEqual(transport.call_count, 2)
+        sleep_mock.assert_called_once_with(0.5)
 
     def test_https_transport_uses_proxy_from_environment(self):
         proxy = "http://127.0.0.1:7897"
