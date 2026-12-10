@@ -75,18 +75,24 @@ It is `null` when the environment supplies no success flag. A rejected skill
 consumes a decision. Invalid model JSON ends the episode before a step.
 The CLI returns 1 when any episode fails to reach `completed`.
 
-## Milestone B · Benchmark adapter
+## Milestone B (Real MuJoCo)
 
-Implement `BaseHRIEnv` around the MuJoCo benchmark. Return the named PNG and
-current public state from `reset` and `step`. Return the native verdict and
-other final fields in `StepResult.info`. Select the adapter with
-`--env my_adapter:ForkEnv` or add an entry under `[envs.NAME]`.
+Run from a native Windows desktop with the prepared anatomical fork scene.
+The adapter defaults to the sibling `runtime_b/nominal` and `runtime_b/reference`
+directories. Override them with `HRI_MUJOCO_PREPARED_DIR` and `HRI_MUJOCO_REF_DIR`.
 
-To integrate `check_fork_handover.py`, set the top-level
-`evaluator = "my_adapter:evaluate"` in the TOML. A function or a no-argument
-class with `evaluate(trajectory) -> dict` receives the episode's recorded rows
-and returns its output under `evaluation` in the summary. The adapter can
-pass native benchmark evidence to the evaluator through the step `info` dict.
+```powershell
+Set-Location 'D:\HRI benchmark\hri_eval_pipeline'
+$py = '..\runtime_b\venv\Scripts\python.exe'
+$env:PYTHONUTF8 = '1'
+$env:MUJOCO_GL = 'glfw'
+& $py -B runner.py --env mujoco_fork --agent dummy --episodes 1 --seed 0 --max-decisions 25
+# Live agent (uses the configured GPT credentials)
+& $py -B runner.py --env mujoco_fork --agent gpt --model gpt-4o --episodes 1 --seed 0 --max-decisions 15
+```
+
+Each episode saves a 25 fps `handover.mp4` and clean head-camera PNGs.
+On completed retreat, `native/handover_checks.json` records the fresh replay and physical verdict.
 
 ## 验证 · Tests
 

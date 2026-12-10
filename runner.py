@@ -87,6 +87,12 @@ def run_episode(
             trajectory.append(row)
 
         try:
+            try:
+                parameter = inspect.signature(env_class.__init__).parameters.get("episode_dir")
+            except (TypeError, ValueError):
+                parameter = None  # Some extension constructors expose no signature.
+            if parameter and parameter.kind in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY):
+                env_options = {**env_options, "episode_dir": episode_dir}
             env = env_class(**env_options)
             observation = env.reset(seed=seed)
             current = save_observation(episode_dir, 0, observation)

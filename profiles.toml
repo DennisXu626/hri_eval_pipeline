@@ -35,3 +35,6 @@ api_key_env = "" # Omit Authorization on the default local server.
 
 [envs.mock]
 class = "mock_env:MockForkHandoverEnv"
+
+[envs.mujoco_fork]
+class = "mujoco_env:MuJoCoForkHandoverEnv"

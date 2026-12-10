@@ -6,4 +6,4 @@ requires-python = ">=3.11"
 dependencies = ["Pillow>=10.0"]
 
 [tool.setuptools]
-py-modules = ["contracts", "mock_env", "agents", "runner"]
+py-modules = ["contracts", "mock_env", "mujoco_env", "agents", "runner"]

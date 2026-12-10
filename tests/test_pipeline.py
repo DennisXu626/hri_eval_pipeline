@@ -16,7 +16,7 @@ from PIL import Image
 from agents import MAX_RAW_CHARS, AgentProviderError, DummyAgent, OpenAICompatibleVLMAgent
 from contracts import Action, ActionFormatError, BaseAgent
 from mock_env import MockForkHandoverEnv
-from runner import main
+from runner import main, run_episode
 
 FAKE_KEY = "test-only-credential-do-not-log"
 TRANSPORT_PROFILE = """
@@ -157,6 +157,36 @@ class PipelineTests(unittest.TestCase):
                 released = env.step(Action("robot_release")).observation
                 self.assertTrue(released.transfer.human_retains)
                 self.assertEqual(released.transfer.shared_support_s, 0)
+
+    def test_episode_dir_injection_and_pickup_facing_receiver(self):
+        received = []
+
+        class RecordingEnv(MockForkHandoverEnv):
+            def __init__(self, episode_dir):
+                super().__init__()
+                received.append(episode_dir)
+
+        for cls in (RecordingEnv, MockForkHandoverEnv):
+            path = self.directory / cls.__name__
+            episode = run_episode(path, 0, DummyAgent, {}, cls, {}, 10, None)
+            self.assertEqual(episode["status"], "completed")
+        self.assertEqual(received, [self.directory / "RecordingEnv"])
+
+        env = MockForkHandoverEnv()
+        env.reset()
+        picked = env.step(Action("pickup")).observation
+        facing = replace(picked.transfer, handle_points_to_receiver=True)
+        self.assertEqual(DummyAgent().act(replace(picked, transfer=facing)), Action("present_handle"))
+
+    def test_dummy_waits_while_receiver_moves_outside_pointing_cone(self):
+        env = MockForkHandoverEnv()
+        env.reset()
+        env.step(Action("pickup"))
+        agent = DummyAgent()
+        for skill in ("present_handle", "wait"):
+            obs = env.step(Action(skill)).observation
+            aligning = replace(obs.transfer, human_handle_contacts_only=False, handle_points_to_receiver=False)
+            self.assertEqual(agent.act(replace(obs, transfer=aligning)), Action("wait"))
 
     def test_multimodal_transport(self):
         raw = f'```json\n{{"skill":"pickup","cue":"{FAKE_KEY}"}}\n```'

@@ -44,7 +44,12 @@ class DummyAgent:
             return Action("retreat")
         if not transfer.robot_holds:
             return Action("pickup")
-        if not transfer.handle_points_to_receiver:
+        last = observation.last_result
+        if last and last.skill == "pickup" and last.status == "executed" and not transfer.human_handle_contacts_only:
+            return Action("present_handle")
+        # The wrist can leave the pointing cone while aligning to a presented fork.
+        receiving = last and last.status == "executed" and last.skill in ("present_handle", "wait")
+        if not transfer.handle_points_to_receiver and not receiving:
             return Action("present_handle")
         if transfer.shared_support_s >= 0.30:
             return Action("robot_release")
