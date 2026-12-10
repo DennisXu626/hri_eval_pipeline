@@ -294,8 +294,17 @@ class MuJoCoForkHandoverEnv(BaseHRIEnv):
             return "Episode has ended."
         if skill == "pickup" and self.started:
             return "Pickup has already run."
-        if skill == "present_handle" and not (p.phase == "pickup" and p.pickup_ready and tr.robot_holds):
-            return "Presentation requires a pickup-ready neck grip."
+        if skill in ("present_handle", "robot_release") and p.phase in (
+            "robot_release", "human_retention", "robot_retreat"
+        ):
+            return "Fork has already been released; retreat once human retention is confirmed."
+        if skill == "present_handle":
+            if p.phase in ("human_grip", "human_take_load"):
+                if tr.shared_support_s >= .30:
+                    return "Handle is already presented and shared support >= 0.30 s; release when ready."
+                return "Handle is already presented; wait for measured human handle grip and support, then release."
+            if not (p.phase == "pickup" and p.pickup_ready and tr.robot_holds):
+                return "Presentation requires a pickup-ready neck grip."
         if skill == "robot_release" and not (p.phase == "human_take_load" and tr.robot_holds
                                              and tr.human_supports and tr.shared_support_s >= .30):
             return "Release requires load-taking and 0.30 s of uninterrupted shared support."

@@ -2,12 +2,14 @@ import base64
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
 from http.client import HTTPException
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 from urllib.error import HTTPError, URLError
 
@@ -55,6 +57,48 @@ class PipelineTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
         self.calls = 0
+
+    def test_mujoco_skill_rejections_reflect_handover_phase(self):
+        # Stub simulator dependencies while importing the adapter for this offline test.
+        with patch.dict(sys.modules, {
+            "h5py": Mock(),
+            "imageio_ffmpeg": Mock(),
+            "mujoco": Mock(),
+            "numpy": Mock(),
+            "scipy.spatial.transform": SimpleNamespace(Rotation=Mock()),
+        }):
+            from mujoco_env import MuJoCoForkHandoverEnv
+
+        env = object.__new__(MuJoCoForkHandoverEnv)
+        env.done = False
+        env.policy = SimpleNamespace(phase="pickup", pickup_ready=False)
+        env.transfer = SimpleNamespace(robot_holds=True, human_supports=False, shared_support_s=0.0)
+        self.assertEqual(env._rejection("present_handle"), "Presentation requires a pickup-ready neck grip.")
+
+        for phase in ("human_grip", "human_take_load"):
+            env.policy.phase = phase
+            for support_s, expected in (
+                (.29, "Handle is already presented; wait for measured human handle grip and support, then release."),
+                (.30, "Handle is already presented and shared support >= 0.30 s; release when ready."),
+            ):
+                with self.subTest(phase=phase, shared_support_s=support_s):
+                    env.transfer.shared_support_s = support_s
+                    self.assertEqual(env._rejection("present_handle"), expected)
+
+        env.policy.phase = "human_retention"
+        for skill in ("present_handle", "robot_release"):
+            with self.subTest(skill=skill):
+                self.assertEqual(
+                    env._rejection(skill),
+                    "Fork has already been released; retreat once human retention is confirmed.",
+                )
+
+        env.policy.phase = "human_grip"
+        env.transfer.shared_support_s = 0.0
+        self.assertEqual(
+            env._rejection("robot_release"),
+            "Release requires load-taking and 0.30 s of uninterrupted shared support.",
+        )
 
     def run_cli(self, *args, config=None):
         self.calls += 1
