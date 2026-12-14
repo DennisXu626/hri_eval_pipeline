@@ -6,6 +6,7 @@ import json
 import math
 import os
 import time
+from io import BytesIO
 from collections.abc import Callable
 from dataclasses import replace
 from http.client import HTTPException
@@ -14,6 +15,30 @@ from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from contracts import Action, Observation
+from hardware_contracts import HEAD, HEIGHT, WIDTH, HardwareObservation, PerceptionState
+from PIL import Image
+
+
+def hardware_png(pixels: bytes) -> bytes:
+    buffer = BytesIO()
+    Image.frombytes("RGB", (WIDTH, HEIGHT), pixels).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def strict_vlm_payload(obs: HardwareObservation, state: PerceptionState | None = None) -> dict:
+    """Offline chat request body. No legacy skill menu, free-form feedback or provider."""
+    if type(obs) is not HardwareObservation or tuple(c.name for c in obs.cameras) != HEAD:
+        raise ValueError("Expected calibrated head stereo")
+    public = obs.to_public_dict()
+    if state is not None:
+        if type(state) is not PerceptionState:
+            raise TypeError("Expected perception estimates")
+        public["estimates"] = state.to_public_dict()
+    content = [{"type": "text", "text": json.dumps(public, allow_nan=False, sort_keys=True)}]
+    for pixels in obs.rgb:
+        encoded = base64.b64encode(hardware_png(pixels)).decode("ascii")
+        content.append({"type": "image_url", "image_url": {"url": "data:image/png;base64," + encoded}})
+    return {"messages": [{"role": "user", "content": content}]}
 
 CODEX_AUTH_PATH = Path.home() / "AppData" / "Local" / "Codex-API" / "auth.json"
 MAX_RAW_CHARS = 4_096

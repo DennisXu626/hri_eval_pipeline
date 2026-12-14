@@ -38,3 +38,8 @@ class = "mock_env:MockForkHandoverEnv"
 
 [envs.mujoco_fork]
 class = "mujoco_env:MuJoCoForkHandoverEnv"
+
+[envs.mujoco_fork_strict]
+class = "mujoco_env:StrictStereoProbe"
+observation_regime = "hardware_stereo_only"
+camera_names = ["robot_head_left", "robot_head_right"]

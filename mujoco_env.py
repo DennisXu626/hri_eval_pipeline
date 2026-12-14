@@ -6,7 +6,7 @@ import os
 import shutil
 import sys
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from io import BytesIO
 from pathlib import Path
 
@@ -26,6 +26,62 @@ STATE_FIELDS = ("qpos", "qvel", "ctrl", "mocap_pos", "mocap_quat")
 MAX_TICKS = 2200
 # ReceivingHand's validated vertical travel limit for robot load yielding.
 MAX_LOAD_YIELD_M = .008
+
+
+class StrictStereoProbe:
+    """Private deterministic playback adapter. No policy, planner or legacy reset."""
+
+    def __init__(self, observation_regime, camera_names, prepared_dir=None):
+        from hardware_contracts import REGIME, validate_cameras
+        if observation_regime != REGIME:
+            raise ValueError("Invalid sensor regime")
+        self.cameras = validate_cameras(tuple(camera_names))
+        self.prepared = Path(prepared_dir or os.environ.get("HRI_MUJOCO_PREPARED_DIR") or RUNTIME / "nominal")
+
+    @contextmanager
+    def open(self, xml, config):
+        from hardware_contracts import HEIGHT, WIDTH
+        from mujoco_sensors import PadSampler, RobotSensors
+        reference = Path(os.environ.get("HRI_MUJOCO_REF_DIR") or RUNTIME / "reference").resolve()
+        for path in (reference / "src", reference / "scripts"):
+            if str(path) not in sys.path:
+                sys.path.insert(0, str(path))
+        from fork_handover import setup
+
+        self.env = env = setup(xml, config)
+        self.robot = RobotSensors(env.model, self.cameras)
+        self.pads = PadSampler(env.model)
+        audit = env._audit_substep
+        was_enabled = env.audit_enabled
+
+        def sample(contact_time):
+            if was_enabled:
+                audit(contact_time)
+            self.pads.sample(env.model, env.data, contact_time)
+
+        env._audit_substep = sample
+        env.audit_enabled = True
+        self.options = mujoco.MjvOption()
+        self.options.geomgroup[3:5] = 0
+        self.options.sitegroup[:] = 0
+        try:
+            with mujoco.Renderer(env.model, HEIGHT, WIDTH) as self.renderer:
+                yield self
+        finally:
+            env._audit_substep = audit
+            env.audit_enabled = was_enabled
+
+    def capture(self):
+        from mujoco_sensors import render_view
+        data = self.env.data
+        if self.env.tick % (2 * self.env.substeps):
+            raise ValueError("Outside the stereo clock")
+        return self.robot.observe(data, lambda n: render_view(self.renderer, data, self.options, n),
+                                  self.pads.latest(data.time))
+
+    def advance(self, action, receiver_input):
+        self.env.human.set_inputs(self.env.model, self.env.data, receiver_input)
+        self.env.step(action)  # discard native oracle
 
 
 class _PickupReady(Exception):

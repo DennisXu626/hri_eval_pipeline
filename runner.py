@@ -240,9 +240,9 @@ def positive_int(value: str) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "profiles.toml")
-    parser.add_argument("--agent", default="dummy", help="Agent profile from the TOML file.")
+    parser.add_argument("--agent", help="Agent profile (C1 accepts only sensor_probe).")
     parser.add_argument("--env", default="mock", help="Environment profile or module:ClassName.")
-    parser.add_argument("--episodes", type=positive_int, default=2)
+    parser.add_argument("--episodes", type=positive_int)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--max-decisions", type=positive_int, default=10)
     parser.add_argument("--output-dir", type=Path, default=ROOT / "outputs")
@@ -252,12 +252,27 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with args.config.open("rb") as stream:
             config = tomllib.load(stream)
-        agent_options = dict(config.get("agents", {})[args.agent])
-        agent_spec = agent_options.pop("class")
-        agent_class = load_class(agent_spec)
         env_options = dict(config.get("envs", {}).get(args.env, {}))
         env_default = "mock_env:MockForkHandoverEnv" if args.env == "mock" else args.env
         env_spec = env_options.pop("class", env_default)
+        if (args.env == "mujoco_fork_strict" or env_spec == "mujoco_env:StrictStereoProbe"
+                or env_options.get("observation_regime") == "hardware_stereo_only"):
+            if (env_spec != "mujoco_env:StrictStereoProbe" or
+                    env_options.get("observation_regime") != "hardware_stereo_only" or
+                    args.agent not in (None, "sensor_probe") or args.episodes not in (None, 1)
+                    or args.model or args.seed or config.get("evaluator")):
+                parser.error("C1 requires a single seed-0 sensor_probe without agents or evaluators.")
+            from c1_probe import Output, playback
+            probe = load_class(env_spec)(**env_options)
+            output = Output(args.output_dir / f"probe-{uuid4().hex[:12]}")
+            result = playback(probe, output)
+            print(f"hardware_stereo_only sensor probe: {output.root}")
+            return int(result["max_error"] >= 1e-8)
+        args.agent = args.agent or "dummy"
+        args.episodes = args.episodes or 2
+        agent_options = dict(config.get("agents", {})[args.agent])
+        agent_spec = agent_options.pop("class")
+        agent_class = load_class(agent_spec)
         env_class = load_class(env_spec)
         evaluator_spec = config.get("evaluator")
         evaluator = load_class(evaluator_spec) if evaluator_spec else None
