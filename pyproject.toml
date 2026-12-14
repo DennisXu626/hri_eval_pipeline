@@ -5,6 +5,16 @@ description = "Lightweight multimodal robot control demo pipeline"
 requires-python = ">=3.11"
 dependencies = ["Pillow>=10.0", "numpy>=1.26"]
 
+[project.optional-dependencies]
+c2 = ["scipy>=1.10", "h5py>=3.8", "mujoco>=3.3", "imageio-ffmpeg>=0.5"]
+gpu = ["scipy>=1.10", "opencv-python-headless>=4.8", "torch>=2.4", "trimesh>=4",
+       "transformers>=4.46,<5", "mediapipe>=0.10", "omegaconf>=2.3"]
+
 [tool.setuptools]
 py-modules = ["contracts", "mock_env", "mujoco_env", "agents", "runner",
-              "hardware_contracts", "mujoco_sensors", "c1_probe"]
+              "hardware_contracts", "mujoco_sensors", "c1_probe", "perception", "perception_assets",
+              "c2_capture", "c2_worker", "c2_evaluate"]
+
+[tool.setuptools.data-files]
+"assets/fork_v1" = ["assets/fork_v1/mesh.obj", "assets/fork_v1/asset.json"]
+"assets/cup_v1" = ["assets/cup_v1/mesh.obj", "assets/cup_v1/asset.json"]

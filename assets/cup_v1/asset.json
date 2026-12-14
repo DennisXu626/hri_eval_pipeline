@@ -1,0 +1,53 @@
+{
+  "asset_id": "cup_v1",
+  "base_m": 0.003,
+  "bbox_center_m": [
+    0,
+    0,
+    0.0425
+  ],
+  "canonical_frame": "base center (+Z rim)",
+  "central_axis": [
+    0,
+    0,
+    1
+  ],
+  "height_m": 0.085,
+  "keypoints": {
+    "base_center": [
+      0,
+      0,
+      0
+    ],
+    "rim_center": [
+      0,
+      0,
+      0.085
+    ]
+  },
+  "mesh_sha256": "67ac1d76c04e431f655df2cb12300de00d1a9464e92fba81687471727418b14a",
+  "object_prompt": "a cup.",
+  "radius_m": 0.032,
+  "source": "hri_benchmark/dining_scene.py:returned_cup/tableware",
+  "symmetry": "axial_z",
+  "units": "m",
+  "wall_profile_m": [
+    [
+      0.028,
+      0.0
+    ],
+    [
+      0.032,
+      0.0
+    ],
+    [
+      0.032,
+      0.085
+    ],
+    [
+      0.029,
+      0.085
+    ]
+  ],
+  "wall_sectors": 24
+}

@@ -1,0 +1,6 @@
+# Keep C2 metric assets byte-reproducible and the Slurm shebang executable.
+/assets/fork_v1/mesh.obj text eol=lf
+/assets/fork_v1/asset.json text eol=lf
+/assets/cup_v1/mesh.obj text eol=lf
+/assets/cup_v1/asset.json text eol=lf
+/ops/c2/job.sh text eol=lf

@@ -1,0 +1,91 @@
+{
+  "asset_id": "fork_v1",
+  "bbox_center_m": [
+    0.037,
+    0,
+    0
+  ],
+  "boxes_xy_half_mm": [
+    [
+      5,
+      0,
+      10,
+      6
+    ],
+    [
+      77,
+      0,
+      62,
+      7
+    ],
+    [
+      -12.5,
+      0,
+      7.5,
+      14
+    ],
+    [
+      -42.5,
+      -11,
+      22.5,
+      1.5
+    ],
+    [
+      -42.5,
+      -3.7,
+      22.5,
+      1.5
+    ],
+    [
+      -42.5,
+      3.7,
+      22.5,
+      1.5
+    ],
+    [
+      -42.5,
+      11,
+      22.5,
+      1.5
+    ]
+  ],
+  "canonical_frame": "fork (+X handle, +Z normal)",
+  "keypoints": {
+    "handle_end": [
+      0.139,
+      0,
+      0
+    ],
+    "handle_mid": [
+      0.077,
+      0,
+      0
+    ],
+    "neck": [
+      0.005,
+      0,
+      0
+    ],
+    "receiver_grasp_mid": [
+      0.0925,
+      0,
+      0
+    ],
+    "tine_tip": [
+      -0.065,
+      0,
+      0
+    ]
+  },
+  "mesh_sha256": "5cb7af0122b4340b60f579ab47dcb747e61c087efac5f8cdc9fd3dc2b8ecdfab",
+  "object_prompt": "a fork.",
+  "size_m": [
+    0.204,
+    0.028,
+    0.003
+  ],
+  "source": "hri_benchmark/fork.py:add_fork",
+  "symmetry": "roll_x_180",
+  "units": "m",
+  "volume_mm3": 8808
+}

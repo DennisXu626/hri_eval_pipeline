@@ -160,13 +160,66 @@ class EstimatedPose:
 
 
 @dataclass(frozen=True, slots=True)
+class PerceptionQuality:
+    valid: bool
+    confidence: float
+    status: str
+    timestamp_s: float
+    occlusion_ratio: float | None = None
+    ambiguity_flags: tuple[str, ...] = ()
+
+    def to_public_dict(self):
+        _require(type(self.status) is str and self.status in (
+            "VALID", "NO_DETECTION", "AMBIGUOUS_IDENTITY", "INSUFFICIENT_DEPTH",
+            "OCCLUDED", "POSE_INCONSISTENT", "TRACK_LOST", "STALE"))
+        _require(type(self.valid) is bool and self.valid == (self.status == "VALID"))
+        _require(0 <= _number(self.confidence) <= 1)
+        _require(self.occlusion_ratio is None or 0 <= _number(self.occlusion_ratio) <= 1)
+        _require(type(self.ambiguity_flags) is tuple and all(
+            type(flag) is str and flag in ("roll_x_180", "axial_z", "identity")
+            for flag in self.ambiguity_flags))
+        return dict(valid=self.valid, confidence=self.confidence, status=self.status,
+                    timestamp_s=_number(self.timestamp_s), frame_id=BASE,
+                    occlusion_ratio=self.occlusion_ratio, ambiguity_flags=list(self.ambiguity_flags))
+
+
+@dataclass(frozen=True, slots=True)
 class PerceptionState:
     estimated_fork: EstimatedPose | None = None
     estimated_receiver_hand: EstimatedPose | None = None
+    estimated_object: EstimatedPose | None = None
+    asset_id: str | None = None
+    quality: PerceptionQuality | None = None
+
+    def __post_init__(self):
+        if self.asset_id is not None:
+            _require(type(self.asset_id) is str and self.asset_id.isidentifier())
+            if self.asset_id == "fork_v1":
+                pose = self.estimated_object or self.estimated_fork
+                _require(self.estimated_fork in (None, pose))
+                object.__setattr__(self, "estimated_object", pose)
+                object.__setattr__(self, "estimated_fork", pose)
+            else:
+                _require(self.estimated_fork is None)
+        else:
+            _require(self.estimated_object is None and self.quality is None)
+        if self.quality is not None:
+            _require(type(self.quality) is PerceptionQuality)
+            self.quality.to_public_dict()
+            _require(self.quality.valid == (self.estimated_object is not None))
+            if self.quality.valid:
+                pose = self.estimated_object
+                _require(type(pose) is EstimatedPose and pose.valid and
+                         pose.timestamp_s == self.quality.timestamp_s and
+                         pose.confidence == self.quality.confidence)
 
     def to_public_dict(self):
         result = {}
-        for name in ("estimated_fork", "estimated_receiver_hand"):
+        if self.asset_id is not None:
+            result["asset_id"] = self.asset_id
+        if self.quality is not None:
+            result["quality"] = self.quality.to_public_dict()
+        for name in ("estimated_fork", "estimated_receiver_hand", "estimated_object"):
             pose = getattr(self, name)
             if pose is not None:
                 _require(type(pose) is EstimatedPose)
