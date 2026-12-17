@@ -485,8 +485,12 @@ api_key_env = "HRI_TEST_API_KEY"
         response = MagicMock(code=200)
         response.__enter__.return_value = response
         response.read.return_value = br'{"choices":[{"message":{"content":"{\"skill\":\"wait\"}"}}]}'
+        env = {"HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "NO_PROXY": "localhost"}
+        # Windows needs SystemRoot to initialize TLS before https_open is mocked.
+        if os.name == "nt":
+            env["SystemRoot"] = os.environ["SystemRoot"]
         with (
-            patch.dict(os.environ, {"HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "NO_PROXY": "localhost"}, clear=True),
+            patch.dict(os.environ, env, clear=True),
             patch("urllib.request.HTTPSHandler.https_open", autospec=True, return_value=response) as https_open,
         ):
             agent = OpenAICompatibleVLMAgent("test-vision", base_url="https://test.invalid/v1", api_key_env="")

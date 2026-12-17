@@ -4,3 +4,4 @@
 /assets/cup_v1/mesh.obj text eol=lf
 /assets/cup_v1/asset.json text eol=lf
 /ops/c2/job.sh text eol=lf
+/ops/c2/setup_remote_env.sh text eol=lf
