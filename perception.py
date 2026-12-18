@@ -1,5 +1,5 @@
 """C2 vision-only boundary, metric geometry and bounded artifact I/O (Python 3.10+)."""
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from io import BytesIO
 import json
 import math
@@ -12,7 +12,7 @@ from typing import Protocol
 import numpy as np
 from PIL import Image, ImageFilter
 
-from hardware_contracts import (BASELINE, HEAD, HEIGHT, WIDTH, EstimatedPose, HardwareObservation,
+from hardware_contracts import (BASELINE, HEAD, HEIGHT, JOINTS, WIDTH, EstimatedPose, HardwareObservation,
                                 Matrix, PerceptionQuality, PerceptionState)
 from perception_assets import PROMPTS, sha256, verified_assets
 
@@ -72,6 +72,8 @@ class Budget:
 
     def charge(self, path, n):
         category = path.parts[0]
+        if category in ("predictions_sgbm", "predictions_gpu", "predictions_gpu_half"):
+            category = "predictions"
         require(category in LIMITS and ".." not in path.parts, "Unexpected output")
         self.used[category] += n
         if self.used[category] > LIMITS[category]*MIB or sum(self.used.values()) > 1024*MIB:
@@ -135,6 +137,7 @@ class VisionPacket:
     timestamp_s: float
     sequence_id: str
     frame_index: int
+    robot_state: tuple[float, ...] | None = None  # position_rad only, fixed JOINTS order
 
     def __post_init__(self):
         require(type(self.asset_id) is str and self.asset_id in PROMPTS and
@@ -148,6 +151,11 @@ class VisionPacket:
         rigid(self.T_base_from_left)
         require(type(self.baseline_m) is float and self.baseline_m == BASELINE and
                 np.allclose(self.K, K, atol=1e-8, rtol=0), "C1 calibration required")
+        if self.robot_state is not None:
+            q = self.robot_state
+            require(type(q) in (list, tuple) and len(q) == len(JOINTS) and
+                    all(type(v) in (float, int) and math.isfinite(v) for v in q), "Invalid encoders")
+            object.__setattr__(self, "robot_state", tuple(q))
         stem = None
         for eye in HEAD:
             value = getattr(self, eye)
@@ -162,7 +170,8 @@ class VisionPacket:
 
     def wire(self):
         require(type(self.robot_head_left) is str, "Save RGB separately")
-        return {field.name: getattr(self, field.name) for field in fields(self)}
+        return {field.name: getattr(self, field.name) for field in fields(self)
+                if getattr(self, field.name) is not None}
 
     @classmethod
     def from_observation(cls, obs, asset_id, sequence_id, index):
@@ -193,7 +202,7 @@ class OnlinePerceptionBackend:
 
     def update(self, obs):
         packet = VisionPacket.from_observation(obs, self.asset, self.sequence_id, self.index)
-        result = self.engine.update(packet)
+        result = self.engine.update(replace(packet, robot_state=obs.joints.position_rad))
         self.index += 1
         return result
 
@@ -207,6 +216,112 @@ def depth_from_disparity(left, right, fx=FOCAL, baseline=BASELINE, scale=1.):
     other = right[y, np.clip(match, 0, left.shape[1]-1).astype(int)]
     valid &= (other > 0) & np.isfinite(other) & (abs(other-left) <= scale)
     return np.divide(fx*scale*baseline, left, out=np.zeros(left.shape, np.float32), where=valid)
+
+
+def robot_links(positions):
+    """G1 and W01 fixed joint mounts in metres, encoder order from JOINTS.
+
+    Return base_link line segments with conservative link radii. Joint axes
+    are local. Both wrists carry the same +45 mm, +90 degree Y adapter.
+    """
+    from scipy.spatial.transform import Rotation
+
+    def step(frame, offset, axis, angle, quat=None):
+        r, t = frame
+        origin = t + r @ offset
+        if quat is not None:
+            r = r @ Rotation.from_quat(np.roll(quat, -1)).as_matrix()
+        return r @ Rotation.from_euler(axis, angle).as_matrix(), origin
+
+    q = dict(zip(JOINTS, positions, strict=True))
+    zero = (0., 0., 0.)
+    torso = step((np.eye(3), np.zeros(3)), zero, "z", q["waist_yaw_joint"])
+    torso = step(torso, (-.0039635, 0, .044), "x", q["waist_roll_joint"])
+    torso = step(torso, zero, "y", q["waist_pitch_joint"])
+    for side, s in (("left", 1), ("right", -1)):
+        frame = torso
+        arm = (
+            ("shoulder_pitch", (.0039563, .10022 if s == 1 else -.10021, .24778), "y",
+             (.990264, s*.139201, .0000138722, -s*.0000986868)),
+            ("shoulder_roll", (0, s*.038, -.013831), "x", (.990268, -s*.139172, 0, 0)),
+            ("shoulder_yaw", (0, s*.00624, -.1032), "z", None),
+            ("elbow", (.015783, 0, -.080518), "y", None),
+            ("wrist_roll", (.1, s*.00188791, -.01), "x", None),
+            ("wrist_pitch", (.038, 0, 0), "y", None),
+            ("wrist_yaw", (.046, 0, 0), "z", None))
+        for i, (joint, offset, axis, mount) in enumerate(arm):
+            start = frame[1]
+            frame = step(frame, offset, axis, q[f"{side}_{joint}_joint"], mount)
+            if i:
+                yield start, frame[1], .041 if i < 5 else .032
+        palm = step(frame, (.045, 0, 0), "y", np.pi/2)
+        yield frame[1], palm[1], .032
+        yield palm[1], palm[1] + palm[0][:, 2]*.08, .039
+        # W01 local Z hinges. Quaternions below use scalar first.
+        bend = (.707105, s*.707108, 0, 0)
+        extend = (.707105, -s*.707108, 0, 0)
+        thumb = [
+            ("CMC_FE", (.01, -s*.026, .0214), (.707105, 0, 0, -.707108) if s == 1
+             else (-.00000259734, .707105, .707108, -.00000259735)),
+            ("CMC_AA", (0, -.005, 0), (.65328, s*.653282, -s*.270598, .270599)),
+            ("MCP_FE", (.065, -.006, -s*.010392), (.965926, -s*.25882, 0, 0)),
+            ("MCP_AA", zero, bend), ("IP", (.039, 0, 0), extend)]
+        fingers = {"thumb": thumb}
+        for digit, offset in (("index", (.001, -s*.0303, .0959)), ("middle", (0, -s*.01, .0989)),
+                              ("ring", (.0015, s*.0103, .0929)), ("pinky", (.00836, .0048, 0))):
+            chain = []
+            mount = (.499998, -.500002, -.5, -.5)
+            if digit == "pinky":
+                chain.append(("CMC", (.01136, s*.0263, .0869), (0, 0, -1, 0) if s == 1 else (0, 0, 0, 1)))
+                mount = (.499998, -s*.5, s*.5, .500002)
+            fingers[digit] = chain + [("MCP_FE", offset, mount), ("MCP_AA", zero, bend),
+                                      ("PIP", (.047, 0, 0), extend), ("DIP", (.0315, 0, 0), None)]
+        for digit, chain in fingers.items():
+            frame = palm
+            for joint, offset, mount in chain:
+                start = frame[1]
+                frame = step(frame, offset, "z", q[f"{side}_{digit}_{joint}"], mount)
+                if offset != zero:
+                    yield start, frame[1], .012
+            yield frame[1], frame[1] + frame[0][:, 0]*.026, .011
+
+
+def backproject(p, y, x, z):
+    k = np.asarray(p.K)
+    return np.column_stack(((x-k[0, 2])*z/k[0, 0], (y-k[1, 2])*z/k[1, 1], z))
+
+
+def robot_masks(p, depth):
+    """Test measured left-eye points against FK capsules, then project to both eyes."""
+    from scipy.ndimage import binary_dilation
+    left, right = np.zeros((2, *depth.shape), bool)
+    camera = np.linalg.inv(p.T_base_from_left)
+    k = np.asarray(p.K)
+    for a, b, radius in robot_links(p.robot_state):
+        ends = np.array([a, b]) @ camera[:3, :3].T + camera[:3, 3]
+        if ends[:, 2].max() <= radius:
+            continue
+        # Project a bounding box first. Apply the metric test only inside it.
+        corners = ends[:, None] + radius*np.array([[i, j, l] for i in (-1, 1)
+                                                   for j in (-1, 1) for l in (-1, 1)])
+        corners = corners.reshape(-1, 3)
+        corners[:, 2] = np.maximum(corners[:, 2], .001)
+        uv = (corners @ k.T)[:, :2]/corners[:, 2:]
+        x0, y0 = np.maximum(0, np.floor(uv.min(0))).astype(int)
+        x1, y1 = np.minimum(depth.shape[::-1], np.ceil(uv.max(0))+1).astype(int)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        z = depth[y0:y1, x0:x1]
+        y, x = np.where((z > 0) & (z >= ends[:, 2].min()-radius) & (z <= ends[:, 2].max()+radius))
+        delta = backproject(p, y+y0, x+x0, z[y, x]) - ends[0]
+        axis = ends[1]-ends[0]
+        along = np.clip((delta @ axis)/max(axis @ axis, 1e-12), 0., 1.)
+        inside = np.linalg.norm(delta-along[:, None]*axis, axis=1) <= radius
+        left[y[inside]+y0, x[inside]+x0] = True
+    y, x = np.where(left)
+    u = np.rint(x-k[0, 0]*p.baseline_m/depth[y, x]).astype(int)
+    right[y[u >= 0], u[u >= 0]] = True
+    return binary_dilation(left), binary_dilation(right)
 
 
 def triangulate(packet, left, right):

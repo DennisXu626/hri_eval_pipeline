@@ -16,12 +16,14 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image, ImageDraw
 
-from hardware_contracts import DIGITS, HEAD, HEIGHT, WIDTH, EstimatedPose
-from perception import (Budget, SyntheticPerceptionBackend, VisionPacket, canonical_pose,
+from hardware_contracts import BASELINE, DIGITS, HEAD, HEIGHT, WIDTH, EstimatedPose
+from perception import (Budget, K, SyntheticPerceptionBackend, VisionPacket, backproject, canonical_pose,
                         depth_from_disparity, depth_supported, encode, invalid, png,
-                        pose_matrix, pose_state, require, rigid, transform_points,
+                        pose_matrix, pose_state, require, rigid, robot_masks, transform_points,
                         triangulate, verify_public)
 from perception_assets import sha256
+
+HAND_MIN_SCORE = .40
 
 
 def read_packet(root, name):
@@ -52,18 +54,37 @@ def native_disparity(disparity, width=WIDTH, height=HEIGHT):
     return np.asarray(resized) * (width / d.shape[1])
 
 
+def stereo_scale(value):
+    scale = float(value)
+    require(.25 < scale <= 1, "Stereo scale must be in (0.25, 1]")
+    return scale
+
+
 class FoundationStereo:
     def __init__(self, model, padder, iterations=32, scale=1.):
-        require(0 < scale <= 1, "Invalid stereo scale")
+        self.scale = scale = stereo_scale(scale)
         self.model, self.padder, self.iterations = model, padder, iterations
         self.size = (round(WIDTH*scale), round(HEIGHT*scale))
+        # The network takes RGB only. Map its horizontal pixels back before
+        # native-grid LR consistency and triangulation with the original K.
+        sx, sy = self.size[0]/WIDTH, self.size[1]/HEIGHT
+        # Pillow scales pixel centers as (coordinate + 0.5) * scale - 0.5.
+        self.K = np.array([
+            [sx, 0., (sx - 1.) / 2],
+            [0., sy, (sy - 1.) / 2],
+            [0., 0., 1.],
+        ]) @ K
+
+    def resize(self, rgb):
+        if self.size == (WIDTH, HEIGHT):
+            return rgb
+        return np.asarray(Image.fromarray(rgb).resize(self.size, Image.Resampling.BILINEAR))
 
     def __call__(self, left, right):
         import torch
 
         def tensor(rgb):
-            if self.size != (WIDTH, HEIGHT):
-                rgb = np.asarray(Image.fromarray(rgb).resize(self.size, Image.Resampling.BILINEAR))
+            rgb = self.resize(rgb)
             # The network normalizes RGB internally, with input range [0, 255].
             return torch.from_numpy(rgb.copy()).permute(2, 0, 1)[None].float().to("cuda:0")
 
@@ -76,10 +97,10 @@ class FoundationStereo:
         return native_disparity(grid)
 
 
-def stereo_depth(matcher, left, right):
+def stereo_depth(matcher, left, right, k=K, baseline=BASELINE):
     forward = matcher(left, right)
     reverse = matcher(right[:, ::-1].copy(), left[:, ::-1].copy())[:, ::-1]
-    return depth_from_disparity(forward, reverse)
+    return depth_from_disparity(forward, reverse, fx=k[0][0], baseline=baseline)
 
 
 def grounded_boxes(processor, outputs, input_ids, size):
@@ -90,8 +111,77 @@ def grounded_boxes(processor, outputs, input_ids, size):
     return post(outputs, input_ids=input_ids, text_threshold=.25, target_sizes=[size], **{key: .3})[0]
 
 
+def mask_box(mask):
+    y, x = np.where(mask)
+    return np.array([x.min(), y.min(), x.max(), y.max()])
+
+
+def stereo_pixels(p, mask, depth):
+    """One disparity per measured pixel, preserving the rectified row."""
+    y, x = np.where(mask & np.isfinite(depth) & (depth > 0))
+    u = np.rint(x - p.K[0][0]*p.baseline_m/depth[y, x]).astype(int)
+    keep = (u >= 0) & (u < x)
+    return y[keep], x[keep], u[keep]
+
+
+def cloud_inliers(p, depth, y, x):
+    z = depth[y, x]
+    median = np.median(z)
+    good = np.abs(z-median) <= max(.008, 4.5*np.median(abs(z-median)))
+    return backproject(p, y[good], x[good], z[good])
+
+
+def metric_match(cloud, vertices):
+    """Rank visible extent softly. Occlusion can shorten any principal axis."""
+    centered = cloud - cloud.mean(0)
+    axes = np.linalg.eigh(centered.T @ centered)[1][:, ::-1]
+    lo, inner_lo, inner_hi, hi = np.percentile(centered @ axes, [5, 10, 90, 95], axis=0)
+    size = np.sort(np.ptp(vertices, axis=0))[::-1]
+    # Only veto gross oversize, never a noisy minor axis or a short fragment.
+    if np.linalg.norm(hi-lo) > 3*np.linalg.norm(size):
+        return None
+    lengths = inner_hi-inner_lo
+    # Occlusion can hide extent but cannot explain excess extent. Keep both
+    # penalties soft so stereo noise on a thin edge cannot veto a match.
+    log_ratio = np.log((lengths[:2]+.005)/(size[:2]+.005))
+    penalty = np.where(log_ratio > 0, 2*log_ratio, -.5*log_ratio)
+    return float(np.exp(-penalty.mean()))
+
+
+def associate(p, depth, left, right, vertices=None):
+    """Pair distinct SAM masks by measured epipolar support, size and model scores."""
+    ranked = []
+    for a, sa in left:
+        y, x, u = stereo_pixels(p, a, depth)
+        if len(y) < max(100, .25*a.sum()):
+            continue
+        for b, sb in right:
+            match = b[y, u]
+            count = match.sum()
+            support = min(count/len(y), count/b.sum()) if b.any() else 0.
+            if count < 100 or support < .35:
+                continue
+            fit = 1.
+            if vertices is not None:
+                cloud = cloud_inliers(p, depth, y[match], x[match])
+                fit = metric_match(cloud, vertices)
+                if fit is None:
+                    continue
+            score = min(sa, sb)
+            rank = .4*support + .35*fit + .25*score
+            ranked.append((rank, [a, b], score))
+    if not ranked:
+        return None, 0., "NO_DETECTION" if not left or not right else "POSE_INCONSISTENT"
+    ranked.sort(key=lambda row: row[0], reverse=True)
+    best, masks, score = ranked[0]
+    for rank, other, _ in ranked[1:]:
+        if best-rank < .045 and any((a & b).sum() < .7*(a | b).sum() for a, b in zip(masks, other)):
+            return None, 0., "AMBIGUOUS_IDENTITY"
+    return masks, score, "VALID"
+
+
 class GroundedSAM2:
-    """Detector returns [(xyxy, score)]. Only per-eye current-image SAM state."""
+    """Bounded current-frame proposals. The only history is a verified CAD box."""
     def __init__(self, detect, predictor):
         self.detect, self.predictor = detect, predictor
         self.reset()
@@ -110,33 +200,105 @@ class GroundedSAM2:
                 return
             self.boxes[eye] = box.flatten()
 
-    def update(self, p, timed):
-        masks, scores = [], []
-        for eye in HEAD:
+    def update(self, p, timed, depth=None, mesh=None, *, retry=False):
+        def tiled_proposals(rgb, prompt, focus=None):
+            h, w = rgb.shape[:2]
+            origins = [(x, y) for y in (0, h//3) for x in (0, w//3)]
+            if focus is not None:
+                # Use only the tile nearest the weak hand box's center.
+                x0, y0, x1, y1 = focus
+                origins = [(w//3 if x0+x1 >= w else 0, h//3 if y0+y1 >= h else 0)]
+            boxes = []
+            for x, y in origins:
+                tile = rgb[y:y+h-h//3, x:x+w-w//3]
+                for box, score in timed("dino", self.detect, tile, prompt):
+                    boxes.append((np.asarray(box)+[x, y, x, y], score))
+            return sorted(boxes, key=lambda item: -item[1])[:5]
+
+        def proposals(rgb, prompt, tiles=False):
+            boxes = list(timed("dino", self.detect, rgb, prompt))
+            if tiles and not any(score >= .25 for _, score in boxes):
+                boxes.extend(tiled_proposals(rgb, prompt))
+            return sorted(boxes, key=lambda item: -item[1])[:5]
+
+        if depth is None:
+            boxes = proposals(p.robot_head_left, p.object_prompt)
+            return None, 0., "AMBIGUOUS_IDENTITY" if len(boxes) > 1 else "INSUFFICIENT_DEPTH"
+
+        def segment(boxes, exclude=None, crop=False, min_score=.3):
+            result = []
+            for box, prob in boxes:
+                if prob < min_score:
+                    continue
+                def predict():
+                    return self.predictor.predict(box=np.asarray(box), multimask_output=False)
+
+                masks, conf, _ = timed("sam2", predict)
+                mask = np.asarray(masks).reshape(depth.shape).astype(bool)
+                score = min(float(np.ravel(conf)[0]), float(prob))
+                if crop:
+                    # A SAM hand mask can extend up the forearm.
+                    x, y, u, v = np.maximum(0, np.rint(box).astype(int))
+                    mask[:y] = mask[v+1:] = False
+                    mask[:, :x] = mask[:, u+1:] = False
+                if exclude is not None:
+                    mask &= ~exclude
+                if min_score <= score <= 1 and mask.sum() >= 100:
+                    result.append((mask, score))
+            return result
+
+        # Same-frame re-registration only needs a fresh object proposal.
+        if not retry:
+            self.robot = list(robot_masks(p, depth)) if p.robot_state is not None else []
+        objects, hands = [], []
+        for i, eye in enumerate(HEAD):
             rgb = getattr(p, eye)
-            if eye not in self.boxes or p.frame_index % 5 == 0:
-                boxes = timed("dino", self.detect, rgb, p.object_prompt)
-                if len(boxes) != 1:
-                    return None, 0., "AMBIGUOUS_IDENTITY" if boxes else "NO_DETECTION"
-                self.boxes[eye], self.scores[eye] = boxes[0]
+            timed("sam2", self.predictor.set_image, rgb)
+            if not retry and p.robot_state is None:
+                # Legacy RGB-only packets: never infer encoder angles from a frame ID.
+                robot = np.zeros_like(depth, bool)
+                for mask, score in segment(proposals(rgb, "a robotic arm. a robotic gripper.")):
+                    if score >= .4:
+                        robot |= mask
+                self.robot.append(robot)
+            if not retry:
+                prompt = "a human hand."
+                boxes = proposals(rgb, prompt)
+                hand = segment(boxes, self.robot[i], crop=True, min_score=HAND_MIN_SCORE)
+                if not hand:
+                    boxes = tiled_proposals(rgb, prompt, boxes[0][0] if boxes else None)
+                    hand = segment(boxes, self.robot[i], crop=True, min_score=HAND_MIN_SCORE)
+                hands.append(hand)
+            if eye in self.boxes and p.frame_index % 5:
+                boxes = [(self.boxes[eye], self.scores[eye])]
+            else:
+                boxes = proposals(rgb, p.object_prompt, tiles=True)
+            objects.append(segment(boxes))
 
-            def segment():
-                self.predictor.set_image(rgb)
-                return self.predictor.predict(box=np.asarray(self.boxes[eye]), multimask_output=False)
-
-            masks_out, conf, _ = timed("sam2", segment)
-            mask = np.asarray(masks_out).reshape(HEIGHT, WIDTH).astype(bool)
-            y, x = np.where(mask)
-            score = min(float(np.ravel(conf)[0]), float(self.scores[eye]))
-            if not x.size or not .3 <= score <= 1:
-                return None, 0., "TRACK_LOST"
-            self.boxes[eye] = [x.min(), y.min(), x.max(), y.max()]
-            masks.append(mask)
-            scores.append(score)
-        l, r = [np.mean(np.where(m), axis=1) for m in masks]
-        if l[1] <= r[1] or abs(l[0]-r[0]) > 25:
-            return None, 0., "AMBIGUOUS_IDENTITY"
-        return masks, min(scores), "VALID"
+        if not retry:
+            self.hand_pair = associate(p, depth, *hands)
+        result = associate(p, depth, *objects, mesh[0])
+        if result[0] is None and (objects[0] or objects[1]):
+            # One bounded cross-eye rescue. A projected box is only a prompt:
+            # require fresh SAM evidence and repeat all geometric checks.
+            y, x, u = stereo_pixels(p, np.ones_like(depth, bool), depth)
+            original = [list(eye) for eye in objects]
+            for i in (0, 1):
+                seeds = []
+                for mask, score in original[1-i][:3]:
+                    keep = mask[y, u if i == 0 else x]
+                    if keep.sum() >= 100:
+                        target = np.zeros_like(mask)
+                        target[y[keep], (x if i == 0 else u)[keep]] = True
+                        seeds.append((mask_box(target), score))
+                if seeds:
+                    timed("sam2", self.predictor.set_image, getattr(p, HEAD[i]))
+                    objects[i].extend(segment(seeds))
+            result = associate(p, depth, *objects, mesh[0])
+        masks, score, _ = result
+        if masks is not None:
+            self.scores = dict.fromkeys(HEAD, score)
+        return result
 
 
 class FoundationPose:
@@ -230,6 +392,90 @@ def mediapipe_stereo(p, detect, previous=None):
     return {k: dict(valid=True, confidence=score, position_m=v.tolist()) for k, v in points.items()}, pose
 
 
+def receiving_hand(p, depth, pair, robot, detector=None, previous=None):
+    """Estimate the receiver only from bilateral, non-robot, measured pixels.
+
+    The broad part of the cloud supports the palm. A wrist needs evidence
+    of a continuing forearm beyond the mask, not an arbitrary PCA sign.
+    """
+    from scipy.spatial.transform import Rotation
+    masks, score, _ = pair
+    if masks is None or score < HAND_MIN_SCORE:
+        return {}, None
+    left, right = (mask & ~blocked for mask, blocked in zip(masks, robot))
+    y, x, u = stereo_pixels(p, left, depth)
+    keep = right[y, u]
+    if keep.sum() < max(150, .4*masks[0].sum()):
+        return {}, None
+    cloud = cloud_inliers(p, depth, y[keep], x[keep])
+    if len(cloud) < max(120, .6*keep.sum()):
+        return {}, None
+    center = np.median(cloud, axis=0)
+    axes = np.linalg.eigh(np.cov(cloud.T))[1][:, ::-1]
+    local = (cloud-center) @ axes
+    lo, hi = np.percentile(local, [2, 98], axis=0)
+    length, width, thickness = hi-lo
+    if not (.055 <= length <= .255 and .033 <= width <= .145 and thickness <= .11):
+        return {}, None
+
+    # Look for connected depth just beyond each end, within a wrist-width cylinder.
+    x0, y0, x1, y1 = mask_box(left)
+    pad = int(np.ceil(.05*p.K[0][0]/center[2]))
+    roi = np.s_[max(0, y0-pad):y1+pad+1, max(0, x0-pad):x1+pad+1]
+    yy, xx = np.where(~left[roi] & ~robot[0][roi] & (depth[roi] > 0))
+    yy, xx = yy + roi[0].start, xx + roi[1].start
+    outside = (backproject(p, yy, xx, depth[yy, xx])-center) @ axes
+    axial = outside[np.linalg.norm(outside[:, 1:], axis=1) < min(.04, width/2), 0]
+    ends = [np.count_nonzero((axial < lo[0]) & (axial > lo[0]-.04)),
+            np.count_nonzero((axial > hi[0]) & (axial < hi[0]+.04))]
+    wrist = None
+    forward = axes[:, 0]
+    if max(ends) > max(.035*len(cloud), 2*min(ends)):
+        side = int(np.argmax(ends))
+        edge = (lo if side == 0 else hi)[0]
+        forward = forward * (1-2*side)
+        band = cloud[abs(local[:, 0]-edge) < .01]
+        if len(band) >= 10:
+            wrist = np.median(band, axis=0)
+            # MCP region is distal to the wrist, before the fingers taper.
+            distance = (cloud-wrist) @ forward
+            palm = cloud[abs(distance-min(.082, .55*length)) < .015]
+            if len(palm) >= 20:
+                center = np.median(palm, axis=0)
+    transform = np.asarray(p.T_base_from_left)
+    r, t = transform[:3, :3], transform[:3, 3]
+    palm_base = r @ center + t
+    if previous is not None and np.linalg.norm(palm_base-previous) > .15:
+        return {}, None
+
+    def landmark(point):
+        return dict(valid=True, confidence=float(score), position_m=point.tolist())
+
+    points = {"palm": landmark(palm_base)}
+    if wrist is not None:
+        points["wrist"] = landmark(r @ wrist + t)
+    if detector is not None:
+        refined, pose = mediapipe_stereo(p, detector)
+        if pose and np.linalg.norm(palm_base-pose.position_m) < .035:
+            # Require measured non-robot support for each optional landmark.
+            from scipy.spatial import cKDTree
+            tree = cKDTree(cloud @ r.T + t)
+            supported = {k: v for k, v in refined.items() if tree.query(v["position_m"])[0] < .03}
+            if "palm" in supported and "wrist" in supported:
+                return {**points, **supported}, pose
+    # A geometric palm frame: visible normal faces the camera. When no
+    # wrist is observable, choose the image-up sign for the long axis.
+    if wrist is None and forward[1] > 0:
+        forward = -forward
+    normal = axes[:, 2]
+    if normal @ center > 0:
+        normal = -normal
+    basis = np.column_stack((np.cross(forward, normal), forward, normal))
+    quat = Rotation.from_matrix(r @ basis).as_quat()
+    return points, EstimatedPose(p.timestamp_s, tuple(map(float, palm_base)),
+                                 tuple(map(float, np.roll(quat, 1))), float(score), True)
+
+
 def mesh_data(path):
     vertices, faces = [], []
     for line in path.read_text(encoding="ascii").splitlines():
@@ -248,24 +494,84 @@ def project(xyz, pose, k, baseline=0.):
     return uvz[:, :2] / uvz[:, 2:]
 
 
-def consistency(packet, candidate, mesh, masks, depth):
+def cad_depth(mesh, pose, k, baseline, shape):
+    """Triangle z-buffer in optical metres, with perspective-correct interpolation."""
     vertices, faces = mesh
-    ratios = []
-    for i, mask in enumerate(masks):
-        uv = project(vertices, candidate, packet.K, i*packet.baseline_m)
-        image = Image.new("1", (WIDTH, HEIGHT))
-        draw = ImageDraw.Draw(image)
-        for face in faces:
-            draw.polygon(uv[face].ravel().tolist(), fill=1)
-        projected = np.asarray(image)
+    uv = project(vertices, pose, k, baseline)
+    z = vertices @ pose[2, :3] + pose[2, 3]
+    result = np.full(shape, np.inf, np.float32)
+    for face in faces:
+        a, b, c = uv[face]
+        x0, y0 = np.maximum(0, np.ceil(uv[face].min(0))).astype(int)
+        x1, y1 = np.minimum(shape[::-1], np.floor(uv[face].max(0))+1).astype(int)
+        if x0 >= x1 or y0 >= y1:
+            continue
+        bx, by = b-a
+        cx, cy = c-a
+        det = bx*cy-by*cx
+        if abs(det) < 1e-9:
+            continue
+        y, x = np.ogrid[y0:y1, x0:x1]
+        v = ((x-a[0])*cy-(y-a[1])*cx)/det
+        w = ((y-a[1])*bx-(x-a[0])*by)/det
+        u = 1.-v-w
+        inside = (u >= -1e-7) & (v >= -1e-7) & (w >= -1e-7)
+        za, zb, zc = z[face]
+        patch = result[y0:y1, x0:x1]
+        patch[inside] = np.minimum(patch[inside], 1./(u[inside]/za+v[inside]/zb+w[inside]/zc))
+    return result
+
+
+def reprojection(p, pose, mesh, masks, depth, robot):
+    overlaps = []
+    for i, observed in enumerate(masks):
+        predicted = cad_depth(mesh, pose, p.K, i*p.baseline_m, depth.shape)
+        projected = np.isfinite(predicted)
         if i == 0:
-            # Conservatively label foreground only in front of the nearest CAD point.
-            nearest = (vertices @ candidate[2, :3] + candidate[2, 3]).min()
-            hidden = projected & (depth > 0) & (depth < nearest-.005)
+            measured = np.isfinite(depth) & (depth > 0)
+            hidden = projected & (robot[0] | (measured & ~observed & (depth < predicted-.008)))
             ratio = float(hidden.sum()/max(1, projected.sum()))
-            projected = projected & ~hidden
-        ratios.append(float((projected & mask).sum()/max(1, (projected | mask).sum())))
-    return min(ratios), ratio
+            # Project measured foreground to the right, never copy left pixel coordinates.
+            y, x, u = stereo_pixels(p, hidden, depth)
+            foreground = robot[1].copy()
+            foreground[y, u] = True
+            supported = observed & measured & projected & ~hidden
+            residual = abs(depth[supported]-predicted[supported])
+            fit = float(np.mean(residual <= .012)) if len(residual) >= 80 else 0.
+        else:
+            hidden = foreground
+        visible = projected & ~hidden
+        overlaps.append(float((visible & observed).sum()/max(1, (visible | observed).sum())))
+    return min(overlaps), fit, ratio
+
+
+def consistency(packet, candidate, mesh, masks, depth, robot=None, symmetry="identity"):
+    """Reject a weak or indistinguishable direction, never commit a speculative flip."""
+    if robot is None:
+        robot = np.zeros((2, *depth.shape), bool)
+    overlap, fit, ratio = reprojection(packet, candidate, mesh, masks, depth, robot)
+    if ratio > .85 or min(overlap, fit) < .5:
+        return 0., ratio
+    vertices = mesh[0]
+    # Rotate about the oriented box centre, not the asset origin. Metadata
+    # defines equivalent rotations, which must not compete as distinct poses.
+    axes = np.linalg.eigh(np.cov(vertices.T))[1]
+    local = vertices @ axes
+    center = axes @ ((local.min(0)+local.max(0))/2)
+    for axis in axes.T:
+        if ((symmetry == "roll_x_180" and abs(axis[0]) > .9999) or
+                (symmetry == "axial_z" and abs(axis[2]) > .9999)):
+            continue
+        flip = np.eye(4)
+        flip[:3, :3] = 2*np.outer(axis, axis)-np.eye(3)
+        flip[:3, 3] = center-flip[:3, :3] @ center
+        alternative = candidate @ flip
+        if np.min(vertices @ alternative[2, :3] + alternative[2, 3]) <= 0:
+            continue
+        other, support, hidden = reprojection(packet, alternative, mesh, masks, depth, robot)
+        if hidden <= .85 and .7*(overlap-other) + .3*(fit-support) < .035:
+            return 0., ratio
+    return min(overlap, fit), ratio
 
 
 class Engine(SyntheticPerceptionBackend):
@@ -279,7 +585,7 @@ class Engine(SyntheticPerceptionBackend):
         self.tracker = self.poses[asset_config["asset_id"]]
         self.tracker.reset()
         self.segmenter.reset()
-        self.last = self.wrist = None
+        self.last = self.palm = None
         if self.hawor:
             self.hawor.reset()
 
@@ -304,35 +610,71 @@ class Engine(SyntheticPerceptionBackend):
             return replace(invalid(p, status, ratio), estimated_receiver_hand=hand_pose)
 
         if not self.begin(p):
+            self.palm = None
             return lost("STALE")
-        self.hand, hand_pose = self.timed("hand", mediapipe_stereo, p, self.hand_detector, self.wrist)
-        if not self.hand and self.hawor:
-            self.hand, hand_pose = self.timed("hand", self.hawor.update, p)
-        self.wrist = self.hand.get("wrist", {}).get("position_m")
-        self.depth = self.timed("stereo", stereo_depth, self.stereo, p.robot_head_left, p.robot_head_right)
-        if self.last is not None and isinstance(self.segmenter, GroundedSAM2):
-            self.segmenter.reproject(p, self.last, self.meshes[p.asset_id][0])
-        self.masks, score, status = self.segmenter.update(p, self.timed)
-        if self.masks is None:
-            return lost(status)
-        try:
-            candidate = self.timed("foundationpose", self.tracker.update, p, self.depth, self.masks[0])
-            if candidate is None:
-                return lost("INSUFFICIENT_DEPTH")
-            overlap, ratio = consistency(p, candidate, self.meshes[p.asset_id], self.masks, self.depth)
-            t = rigid(np.asarray(p.T_base_from_left) @ candidate)
-        except ValueError:
-            return lost("POSE_INCONSISTENT")
-        if ratio > .85:
-            return lost("OCCLUDED", ratio)
-        if overlap < .15:
-            return lost("POSE_INCONSISTENT", ratio)
-        if self.last is not None:
-            delta = self.last[:3, :3].T @ t[:3, :3]
-            if np.linalg.norm(self.last[:3, 3]-t[:3, 3]) > .12 or np.trace(delta) < 2:
-                return lost("TRACK_LOST", ratio)
-        self.last, self.tracker.tracking = t, True
-        return pose_state(p, t, min(score, overlap), self.asset["symmetry"], ratio, hand_pose)
+        self.depth = self.timed("stereo", stereo_depth, self.stereo, p.robot_head_left, p.robot_head_right,
+                                 p.K, p.baseline_m)
+        mesh = self.meshes[p.asset_id]
+        grounded = isinstance(self.segmenter, GroundedSAM2)
+        if grounded and self.last is not None:
+            try:
+                self.segmenter.reproject(p, self.last, mesh[0])
+            except ValueError:
+                self.segmenter.reset()
+        # At most one same-frame re-registration after a failed warm update.
+        # Even a fresh registration must be continuous with the last accepted pose.
+        for attempt in range(2 if self.tracker.tracking else 1):
+            if attempt:
+                self.mode = "registration"
+                self.tracker.reset()
+                self.segmenter.reset()
+            if grounded:
+                self.masks, score, status = self.segmenter.update(
+                    p, self.timed, self.depth, mesh, retry=bool(attempt))
+                if not attempt:
+                    self.hand, hand_pose = self.timed("hand", receiving_hand, p, self.depth,
+                                                      self.segmenter.hand_pair, self.segmenter.robot,
+                                                      self.hand_detector, self.palm)
+                    self.palm = self.hand.get("palm", {}).get("position_m")
+            else:
+                self.masks, score, status = self.segmenter.update(p, self.timed)
+            ratio = None
+            if self.masks is None:
+                continue
+            try:
+                candidate = self.timed("foundationpose", self.tracker.update, p, self.depth, self.masks[0])
+                if candidate is None:
+                    status = "INSUFFICIENT_DEPTH"
+                    continue
+                # Only measured foreground depth can occlude CAD, not an arm proposal.
+                overlap, ratio = self.timed("foundationpose", consistency, p, candidate, mesh,
+                                            self.masks, self.depth, None, self.asset["symmetry"])
+                t = rigid(np.asarray(p.T_base_from_left) @ candidate)
+            except ValueError:
+                status = "POSE_INCONSISTENT"
+                continue
+            if ratio > .85:
+                return lost("OCCLUDED", ratio)
+            # Evaluate every supported pair, but never commit a weak detection or pose.
+            confidence = min(score, overlap)
+            if confidence < .5:
+                status = "POSE_INCONSISTENT"
+                continue
+            if self.last is not None:
+                delta = self.last[:3, :3].T @ t[:3, :3]
+                # Compare the closest symmetry-equivalent rotation against cos(60°).
+                cosine = (np.trace(delta)-1)/2
+                if self.asset["symmetry"] == "axial_z":
+                    cosine = delta[2, 2]
+                elif self.asset["symmetry"] == "roll_x_180":
+                    rolled = delta @ np.diag([1, -1, -1])
+                    cosine = max(cosine, (np.trace(rolled)-1)/2)
+                if np.linalg.norm(self.last[:3, 3]-t[:3, 3]) > .12 or cosine < .5:
+                    status = "TRACK_LOST"
+                    continue
+            self.last, self.tracker.tracking = t, True
+            return pose_state(p, t, confidence, self.asset["symmetry"], ratio, hand_pose)
+        return lost(status, ratio)
 
 
 @contextmanager
@@ -441,7 +783,7 @@ def trusted_pose_load(torch, config):
         yield
 
 
-def load_engine(root, config, stereo):
+def load_engine(root, config, stereo, scale=1.):
     for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE", "HF_HUB_DISABLE_TELEMETRY"):
         os.environ[name] = "1"
     import torch
@@ -485,7 +827,7 @@ def load_engine(root, config, stereo):
     matcher = stereo_sgbm
     if stereo == "foundation_stereo":
         model, padder = stereo_model(config)
-        matcher = FoundationStereo(model.to(device), padder)
+        matcher = FoundationStereo(model.to(device), padder, scale=scale)
 
     NativePose, ScorePredictor, PoseRefinePredictor, erode, bilateral = pose_api(config)
     with trusted_pose_load(torch, config):
@@ -520,8 +862,12 @@ def load_engine(root, config, stereo):
 
 
 def run(public_dir, output_dir, backend="dry_run", config=None, stereo="stereo_sgbm", engine=None,
-        compare_sgbm=False):
+        compare_sgbm=False, stereo_scale=1., compare_half=False):
     """The reader alone sees the manifest. Only the current packet reaches update()."""
+    require(.25 < stereo_scale <= 1 and (stereo_scale == 1 or stereo == "foundation_stereo"),
+            "Invalid FoundationStereo scale")
+    require(not compare_half or (backend == "gpu" and stereo == "foundation_stereo"
+                                 and stereo_scale == 1 and not compare_sgbm), "Invalid dual scale comparison")
     root = Path(os.path.abspath(public_dir))
     tasks = verify_public(root)
     out = Budget(output_dir, predictions_only=True)
@@ -536,14 +882,20 @@ def run(public_dir, output_dir, backend="dry_run", config=None, stereo="stereo_s
         validate_config(config)
         torch.cuda.reset_peak_memory_stats()
         with legacy_numpy():
-            engine = load_engine(root, config, stereo)
+            engine = load_engine(root, config, stereo, stereo_scale)
         inference = torch.inference_mode()
         torch.cuda.synchronize()
     elif engine is None:
         engine = SyntheticPerceptionBackend()
     init_ms = (time.perf_counter()-start)*1000
     with inference, (legacy_numpy() if backend == "gpu" else nullcontext()):
-        primary = predict(root, tasks, out, backend, engine, stereo, "predictions", init_ms)
+        folder = "predictions_gpu" if compare_half else "predictions"
+        primary = predict(root, tasks, out, backend, engine, stereo, folder, init_ms, stereo_scale)
+        if compare_half:
+            full = engine.stereo
+            engine.stereo = FoundationStereo(full.model, full.padder, full.iterations, scale=.5)
+            primary["reference"] = predict(root, tasks, out, backend, engine, stereo,
+                                           "predictions_gpu_half", 0., .5)
         if compare_sgbm:
             # Sequential passes share parameters, not temporal state. reset() also runs
             # before the first packet of the second pass, even for identical sequence IDs.
@@ -553,7 +905,7 @@ def run(public_dir, output_dir, backend="dry_run", config=None, stereo="stereo_s
         return primary
 
 
-def predict(root, tasks, out, backend, engine, stereo, folder, init_ms):
+def predict(root, tasks, out, backend, engine, stereo, folder, init_ms, scale=1.):
     peak = allocated = free = rss = None
     if backend == "gpu":
         import torch
@@ -614,7 +966,9 @@ def predict(root, tasks, out, backend, engine, stereo, folder, init_ms):
         save(task+"_mm.png", png(mm.astype(np.uint16)))
         save(task+".json", encode(record))
         now = time.perf_counter()
-        timings.append(dict(task=task, status=state.quality.status, confidence=state.quality.confidence,
+        exclusion = "encoder_fk" if p.robot_state is not None else "rgbd"
+        timings.append(dict(task=task, robot_exclusion=exclusion if backend == "gpu" else None,
+                            status=state.quality.status, confidence=state.quality.confidence,
                             mode=getattr(engine, "mode", "synthetic"),
                             total=(now-start)*1000, serialization=(now-before_save)*1000,
                             **getattr(engine, "timings", {})))
@@ -624,7 +978,7 @@ def predict(root, tasks, out, backend, engine, stereo, folder, init_ms):
             free = min(free if free is not None else float("inf"), torch.cuda.mem_get_info()[0]/2**30)
             rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/2**20
             require(peak <= 24 and rss <= 24 and free >= 4, "Resource guard")
-    summary = dict(backend=backend, stereo=stereo if backend == "gpu" else None, updates=len(tasks),
+    summary = dict(backend=backend, stereo_scale=scale, stereo=stereo if backend == "gpu" else None, updates=len(tasks),
                    sequences=len(sequences), initialization_ms=init_ms, timings_ms=timings,
                    peak_gpu_gib=peak, peak_allocated_gpu_gib=allocated, min_free_gpu_gib=free,
                    peak_rss_gib=rss, retries=0, downloads=0,
@@ -640,12 +994,14 @@ if __name__ == "__main__":
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--backend", choices=("dry_run", "gpu"), default="dry_run")
     parser.add_argument("--stereo", choices=("stereo_sgbm", "foundation_stereo"), default="stereo_sgbm")
+    parser.add_argument("--stereo-scale", type=stereo_scale, default=1.)
+    parser.add_argument("--compare-half", action="store_true")
     parser.add_argument("--compare-sgbm", action="store_true")
     parser.add_argument("--config", type=Path)
     args = parser.parse_args()
     config = json.loads(args.config.read_bytes()) if args.config else {}
     report = run(args.public_dir, args.output_dir, args.backend, config, args.stereo,
-                 compare_sgbm=args.compare_sgbm)
+                 compare_sgbm=args.compare_sgbm, stereo_scale=args.stereo_scale, compare_half=args.compare_half)
     for branch in (report, report.get("reference")):
         if branch:
             print(json.dumps({k: v for k, v in branch.items() if k not in ("timings_ms", "reference")}))
