@@ -1,6 +1,6 @@
 # Stage C3 · HRI-AMP / CaP-X Unified Eval Harness
 
-Stephen 和张浩老师，按 Stephen 12 月 17 日的建议「简单一些的也是可以的，还是以模型评判能力为准，可以参考 CaP-X 或 Apple 的 AMP」，建议先用简单的 fork handover 测模型的观察、判断和纠错。统一接口同时考虑 humanoid 和之前讨论的 wheeled/mobile 平台。
+Stephen 和张昊老师，按 Stephen 12 月 17 日的建议「简单一些的也是可以的，还是以模型评判能力为准，可以参考 CaP-X 或 Apple 的 AMP」，建议先用简单的 fork handover 测模型的观察、判断和纠错。统一接口同时考虑 humanoid 和之前讨论的 wheeled/mobile 平台。
 
 ## 参考设计
 
