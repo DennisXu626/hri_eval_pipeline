@@ -53,15 +53,11 @@ C2b 两个 backend 来自 Job 174289。C2c-r2 两个尺度对应任务交接标�
 
 ## 观测和评分边界
 
-```text
-Agent 可用
-  双目 RGB + 标定 ───────→ C2 stereo depth / 物体 6D / 人手 3D ─┐
-  机器人编码器 + robot-only FK + 10-pad wrenches ────────────┼─→ C3 agent（拟议）
-                                                              └─→ 公开预测和动作日志
-Evaluator 专用
-  仿真真值：物体位姿、人体状态、mask、depth ─┐
-  公开预测和动作日志 ─────────────────────┴─→ 评分与对照图
-```
+| 边界 | 输入来源 | 处理链路与输出 |
+|---|---|---|
+| **Agent 可用（公开 / 硬件合法）** | 双目 RGB + 相机标定 | `C2` stereo depth / 物体 6D / 人手 3D → 输入 `C3 Agent（拟议）` |
+| **Agent 可用（公开 / 硬件合法）** | 机器人编码器 + `robot-only FK` + `10-pad wrenches` | 与上述感知汇总 → `C3 Agent（拟议）` → 输出 **公开预测和动作日志** |
+| **Evaluator 专用（私有真值）** | 仿真真值（物体位姿、人体状态、GT mask、GT depth）+ **公开预测和动作日志** | 离线真值比对 → 输出 **评分与对照图**（Agent 全程不可见） |
 
 Stage A/B 的 legacy `Observation` 含仿真当前状态。C1 的 `HardwareObservation` 与 C2 的 `PerceptionState` 是 C3 拟沿用的公开边界。评测对照图右侧为 private GT，仅供事后分析。
 
