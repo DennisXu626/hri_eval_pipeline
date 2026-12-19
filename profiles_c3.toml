@@ -1,0 +1,13 @@
+[vision.ci_mock]
+backend = "synthetic"
+evaluation_allowed = false
+
+[vision.ci_sgbm]
+backend = "stereo_sgbm_stub"
+evaluation_allowed = false
+
+[vision.c2c_gpu]
+backend = "foundation_stereo"
+stereo_scale = 0.5
+evaluation_allowed = true
+implemented = false
