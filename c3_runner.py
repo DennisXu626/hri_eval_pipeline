@@ -11,6 +11,7 @@ import tomllib
 from c3_contracts import AtomicCall
 from c3_mujoco import C3MuJoCo
 from c3_tools import CIMockVision, CISGBMVision, C3Tools
+from c3_vision_client import VisionClient
 
 WALL_LIMIT_S = 12 * 60
 PROFILES = Path(__file__).with_name("profiles_c3.toml")
@@ -87,18 +88,24 @@ def run_episode(tools, agent, *, seed=0, wall_limit_s=WALL_LIMIT_S):
             call_log = {}
         turns.append((call_log, _log_value(result)))
         previous = result
+        if result.error and result.error.code == "PERCEPTION_INFRA_FAILURE":
+            stop = result.error.code
+            break
         if result.error and result.error.code == "PHYSICS_FAULT":
             stop = "physics_fault"
             break
     return EpisodeLog(tools.vision.name, False, seed, tuple(turns), stop, tools.platform.timestamp_s)
 
 
-def load_vision(name, *, evaluation=False):
+def load_vision(name, *, evaluation=False, connection=None):
     config = tomllib.loads(PROFILES.read_text(encoding="utf-8"))["vision"].get(name)
     if config is None:
         raise ValueError("Unknown C3 profile")
-    if evaluation or config["evaluation_allowed"]:
-        raise ValueError("C3a runs only the ineligible offline CI profiles")
+    if name == "c2c_gpu" and connection and config == dict(
+            backend="foundation_stereo", stereo_scale=.5, evaluation_allowed=True, implemented=True):
+        return VisionClient(**connection)
+    if evaluation or config["evaluation_allowed"] or name == "c2c_gpu":
+        raise ValueError("Verified GPU connection required")
     return {"ci_mock": CIMockVision, "ci_sgbm": CISGBMVision}[name]()
 
 

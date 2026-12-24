@@ -1,0 +1,290 @@
+"""Offline independent checks. No writable approval flag in the execution path."""
+import ast
+from dataclasses import replace
+from inspect import getsourcefile
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+from unittest.mock import patch
+
+import mujoco as mj
+import numpy as np
+
+from c3_contracts import AtomicCall
+from c3_mujoco import C3MuJoCo, CALIBRATION
+from c3_receiver import AnatomicalArm
+from c3_robot import C3HandController, W01_LOOKUP_TABLES, W01_SOFT_LIMITS
+from c3_runner import _log_value
+from c3_tools import C3Tools, CIMockVision
+from c3_vision_client import BACKEND, SCHEMA, engine_digest, frame, public_packet
+from hardware_contracts import HEIGHT, WIDTH
+from perception import encode, regular, require, verify_public
+from perception_assets import PROMPTS, sha256, verified_assets
+
+ROOT = Path(__file__).resolve().parent
+ARCHIVE = Path(os.environ.get("C3_ARCHIVE_ROOT", "D:/Logs/HRI-Eval/milestone_c"))
+LOGS = Path(os.environ.get("C3_ARCHIVE_LOGS", ROOT.parent / ".codex-orchestrator/c2c_r2_remote_logs"))
+PINS = ("1ab88370d0bde3b783327abae9cf5b0c54232cadc3d410d0e0a87da286387466",
+        "c2e58e35dba8f5d1fd5c662217fae52ce0b57d637154cc42beb85c3311c20206",
+        "4441064650241eadd03f6aad993da772590b99a95c097ca1ef2f61f260b637a8")
+LEGACY = set("""agents contracts runner mujoco_env mock_env workcell_env Observation Action TransferState
+AuthorizedForkPolicy MuJoCoForkHandoverEnv WorkcellEnv PickupFlow skill_menu""".split())
+PRIVATE = set("""qpos qvel xpos xquat mocap_pos mocap_quat contact contacts geom_ids segmentation
+sim_depth task_id scenario scenario_id object_gt human_gt ground_truth gt evaluator oracle phase seed
+support_force score_file object_id reference_index api_key credentials model_name _model _data
+object_pose_gt human_target robot_holds human_supports transfer_state sim_state task_name
+scenario_name task trial_id local_path private_path model_id reference_trajectory
+_receiver _receiver_plan ready_since shift_m delay_s shared_ms retained_ms final_up_n""".split())
+PUBLIC = {"c3_contracts", "c3_tools", "c3_tracking", "c3_vision_client", "c3_vision_server", "c3_robot",
+          "c3_operator"}
+IMPORTS = PUBLIC | set("""ast base64 collections dataclasses functools hashlib http.client http.server io json
+math numpy pathlib PIL re secrets time typing types argparse scipy.spatial.transform hardware_contracts
+perception perception_assets""".split())
+
+
+def inspect_source(name, text):
+    tree = ast.parse(text)
+    public = name in PUBLIC or name == "c3_runner"
+    allowed = IMPORTS.copy()
+    if name == "c3_robot":
+        allowed.update(("hri_benchmark.hand_control", "mujoco_sensors", "mujoco"))
+    if name == "c3_vision_server":
+        allowed.update(("resource", "sys", "torch", "c2_worker", "ops.c2.verify_remote_env"))
+    if name == "c3_runner":
+        allowed.update(("c3_mujoco", "tomllib"))
+    for node in ast.walk(tree):
+        def check(ok):
+            require(ok, f"Boundary violation {name}:{getattr(node, 'lineno', 0)}")
+        if isinstance(node, (ast.ImportFrom, ast.Import)):
+            modules = [node.module or ""] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names]
+            # Permit only the transport primitives needed by persistent sockets.
+            if isinstance(node, ast.ImportFrom) and name == "c3_vision_client" and node.module == "select":
+                check(all(a.name == "select" for a in node.names))
+                modules = []
+            if isinstance(node, ast.ImportFrom) and name == "c3_vision_server" and node.module == "threading":
+                check(all(a.name in {"BoundedSemaphore", "Lock"} for a in node.names))
+                modules = []
+            for module in modules:
+                check(not set(module.split(".")) & LEGACY and (not public or module in allowed))
+                if public and module == "hri_benchmark.hand_control":
+                    check(all(a.name in {"ROOT", "SUFFIXES", "W01Controller"} for a in node.names))
+                if public and module == "mujoco_sensors":
+                    check(all(a.name in {"_fixed", "hinge"} for a in node.names))
+            check(not getattr(node, "level", 0))
+        if isinstance(node, ast.keyword) and node.arg in ("contact_guard", "return_contacts"):
+            check(isinstance(node.value, ast.Constant) and node.value.value is False)
+        if (name == "c3_mujoco" and isinstance(node, ast.Call) and
+                isinstance(node.func, ast.Attribute) and node.func.attr == "update"):
+            check({"contact_guard", "return_contacts"} <= {kw.arg for kw in node.keywords})
+        if isinstance(node, (ast.Name, ast.Attribute, ast.alias, ast.arg, ast.keyword, ast.Constant)):
+            value = (node.value if isinstance(node, ast.Constant) else
+                     getattr(node, "id", getattr(node, "attr", getattr(node, "name", getattr(node, "arg", "")))))
+            if not isinstance(value, str):
+                continue
+            check(not set(value.split(".")) & LEGACY)
+            if public:
+                if value == "contact" and isinstance(node, ast.Constant) and name in ("c3_contracts", "c3_tools"):
+                    continue  # The public delayed-pad event enum.
+                if name == "c3_runner" and value in ("seed", "getattr"):
+                    continue  # Existing synthetic runner metadata and dataclass serializer.
+                check(value not in {"__import__", "import_module", "eval", "exec", "globals", "getattr", "*"})
+                check(value.lower() not in PRIVATE and not re.search(
+                    r"(^|[/\\])(private|scores?|ground_truth)([/\\.]|$)|^(gt_|oracle_|native_)", value.lower()))
+                if name in ("c3_tracking", "c3_vision_client", "c3_vision_server"):
+                    check(value not in PROMPTS and value not in PROMPTS.values())
+                if name in ("c3_tracking", "c3_tools", "c3_contracts", "c3_operator"):
+                    check(value not in ("open", "read_bytes", "read_text") or isinstance(node, ast.Constant))
+
+
+def static_checks(root=ROOT):
+    files = {f.stem: f for f in root.glob("c3_*.py")}
+    require(set(files) == PUBLIC | {"c3_mujoco", "c3_receiver", "c3_runner", "c3_audit"}, "Unreviewed module graph")
+    for name, path in files.items():
+        inspect_source(name, path.read_text(encoding="utf8"))
+    return sorted(files)
+
+
+def behavioral_checks():
+    """Use the actual sensor and dispatcher. Freeze optical input during hidden mutations."""
+    canary = secrets.token_hex(24)
+    with C3MuJoCo(render=False) as env:
+        env.wait_tick()
+        env.wait_tick()
+        env._render, env._renderer = True, object()
+        try:
+            def snapshot():
+                env._capture = None
+                obs = env.capture()
+                tools = C3Tools(env, CIMockVision())
+                calls = [AtomicCall("1", "get_robot_state", "{}"), AtomicCall("2", "observe_rgbd", "{}"),
+                         AtomicCall("3", "locate_human_hand", "{}"),
+                         AtomicCall("4", "locate_object", json.dumps(dict(asset="fork_v1", prompt="a fork.")))]
+                transcript = [_log_value(tools.dispatch(call)) for call in calls]
+                require(all(t["status"] in ("ok", "not_found") for t in transcript), "Audit tool failure")
+                rpc = public_packet(replace(obs, task_id=str(env.seed), instruction=env.metadata["scenario"]),
+                                    next(iter(PROMPTS)), "0"*32, "1"*32)
+                result = encode([obs.to_public_dict(), transcript]) + frame(rpc)
+                require(canary.encode() not in result, "Private canary reached boundary")
+                return result
+
+            with patch("c3_mujoco.render_view", return_value=bytes(WIDTH*HEIGHT*3)):
+                env.metadata = dict(scenario="", score=0, support=0, labels=[], filename="", logs="")
+                before = snapshot()
+                legal = env.joints(), env.pads()
+                model, data = env._model, env._data
+                bodies = [data.body(name) for name in ("fork", "human_root")]
+                transforms = [(body.xpos.copy(), body.xmat.copy()) for body in bodies]
+                fork_pose = data.joint("fork_free").qpos
+                fork_pose[0] += .12
+                data.mocap_pos[:] += .03
+                rotation = np.array([1., 0., 0., 1.])/np.sqrt(2.)
+                for quat in (fork_pose[3:], *data.mocap_quat):
+                    mj.mju_mulQuat(quat, rotation, quat.copy())
+                mj.mj_forward(model, data)
+                for body, (position, orientation), shift in zip(
+                        bodies, transforms, ((.12, 0., 0.), (.03, .03, .03))):
+                    require(np.allclose(body.xpos, position + shift) and
+                            not np.allclose(body.xmat, orientation),
+                            "Differential mutation did not change derived transform: "+body.name)
+                require(legal == (env.joints(), env.pads()),
+                        "Differential mutation changed legal sensor inputs")
+                env.seed = canary
+                env.metadata = dict.fromkeys(env.metadata, canary)
+                env._receiver.stage = canary
+                env._receiver.ready_since = 123.
+                env._receiver.center += .07
+                require(before == snapshot(), "Differential mutation")
+                # Change future, unreleased physics samples in the actual latency queue.
+                queue = env._pads.queue
+                future = [i for i, (t, _) in enumerate(queue) if t > env.timestamp_s-env._pads.latency+1e-9]
+                require(future, "Missing future frames")
+                for i in future:
+                    t, pads = queue[i]
+                    queue[i] = t, tuple(replace(w, force_n=(9., 9., 9.)) for w in pads)
+                require(before == snapshot(), "Causality violation")
+                env._data.qpos[env._sensors.qa[0]] += .01
+                require(before != snapshot(), "Insensible encoder control")
+        finally:
+            env._renderer = None
+    return dict(canary="PASS", differential="PASS", causality="PASS")
+
+
+def verify_archive(archive=ARCHIVE, logs=LOGS):
+    public = archive / "c2_latest/public"
+    require(len(verify_public(public)) == 52, "Incomplete public transfer")
+    raw = (public / "transfer_manifest.json").read_bytes()
+    require(sha256(raw) == PINS[0] and len(json.loads(raw)) == 153, "Public manifest mismatch")
+    scheduler = (logs / "slurm-175018.log").read_text().splitlines()
+    require((logs / "application_exit").read_text().strip() == "0" and
+            re.fullmatch(r"physical=[0-7] device=cuda:0 job=175018", scheduler[0]), "Job linkage")
+    with (logs / "worker.log").open("rb") as stream:
+        summaries = [json.loads(line) for line in stream if line.startswith(b'{"backend": "gpu"')]
+    require(len(summaries) == 2 and len(scheduler) == 3, "Missing scale summaries")
+    for i, (label, scale) in enumerate((("full", 1.), ("half", .5))):
+        root = archive / "c2c_r2_results" / ("predictions_c2c_r2_"+label)
+        raw = (root / "manifest.json").read_bytes()
+        entries = json.loads(raw)
+        require(sha256(raw) == PINS[i+1] and len(entries) == 209, "Prediction manifest mismatch")
+        for name, digest in entries.items():
+            path = root / name
+            regular(path)
+            require(sha256(path.read_bytes()) == digest, "Prediction hash mismatch: "+name)
+        runtime = json.loads((root / "runtime.json").read_bytes())
+        timings = runtime.pop("timings_ms")
+        require(runtime == summaries[i] and runtime["input_sha256"] == PINS[0] and
+                runtime["stereo_scale"] == scale and runtime["stereo"] == "foundation_stereo"
+                and runtime["downloads"] == 0 and len(timings) == runtime["updates"] == 52,
+                "Worker linkage")
+        valid = sum(t["status"] == "VALID" for t in timings)
+        require(scheduler[i+1].startswith(f"foundation_stereo scale {scale} updates 52 valid {valid} "),
+                "Scheduler mismatch")
+    return dict(hashes=571, manifests=list(PINS), job=175018, summaries="PASS",
+                logs={f: sha256((logs / f).read_bytes()) for f in
+                      ("application_exit", "slurm-175018.log", "worker.log")})
+
+
+def source_digest():
+    files = [*ROOT.glob("c3*.py"), *ROOT.glob("ops/c3/*.*"), ROOT / "profiles_c3.toml",
+             ROOT / "mujoco_sensors.py", ROOT / "ops/c2/verify_remote_env.py",
+             *(ROOT / f for f in ("c2_worker.py", "hardware_contracts.py", "perception.py", "perception_assets.py"))]
+    controller = Path(getsourcefile(C3HandController.update))
+    # Bind the active reference inputs using names independent of installation paths.
+    w01 = {f"w01/{p.name}": sha256(p.resolve(strict=True).read_bytes())
+           for p in (controller, W01_LOOKUP_TABLES, W01_SOFT_LIMITS)}
+    receiver = {f"receiver/{p.name}": sha256(p.resolve(strict=True).read_bytes())
+                for p in (Path(getsourcefile(AnatomicalArm)), CALIBRATION)}
+    return sha256(encode({p.relative_to(ROOT).as_posix(): sha256(p.read_bytes()) for p in files} |
+                         {k: sha256(v) for k, v in verified_assets()} | w01 | receiver))
+
+
+def evidence(inventory, scenario, scoring, archive=ARCHIVE, logs=LOGS, *, runtime=None):
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    report = dict(schema="hri.audit.v1", scope="c2c-r2-and-c3", source_commit=commit,
+                source_digest=source_digest(), model_inventory_digest=inventory,
+                backend_digest=engine_digest(inventory), scenario_spec_digest=sha256(scenario),
+                scoring_spec_digest=sha256(scoring), modules=static_checks(),
+                runtime_checks=behavioral_checks(), historical=verify_archive(archive, logs))
+    if runtime is not None:
+        report["runtime_sha256"] = sha256(runtime)
+    return report
+
+
+def verify_execution(report, raw, digest):
+    """Bind the reviewer's canonical execution record to the exact evaluated run."""
+    require(type(raw) is bytes and sha256(raw) == digest, "Missing or modified execution evidence")
+    record = json.loads(raw)
+    require(type(record) is dict and raw == encode(record) and
+            record.get("report_sha256") == sha256(encode(report)) and
+            record.get("historical") == report["historical"], "Execution report mismatch")
+    runtime, ready = record.get("runtime"), record.get("ready")
+    identity = dict(schema=SCHEMA, backend=BACKEND, stereo_scale=.5, engine_digest=report["backend_digest"])
+    require(type(runtime) is dict and sha256(encode(runtime)) == report.get("runtime_sha256")
+            and all(runtime.get(k) == report[k] for k in ("source_commit", "source_digest"))
+            and type(runtime.get("health")) is dict and type(ready) is dict
+            and all(runtime["health"].get(k) == ready.get(k) == v for k, v in identity.items())
+            and ready.get("inventory_digest") == report["model_inventory_digest"], "Execution build mismatch")
+    job, run = record.get("job"), runtime.get("run_id")
+    require(type(job) is int and job > 0 and type(run) is str and re.fullmatch("[A-Za-z0-9_-]{1,64}", run)
+            and re.fullmatch(rf"physical=[0-7] device=cuda:0 job={job}", record.get("scheduler", ""))
+            and record.get("application_exit") == "0"
+            and record.get("isolation") == dict(job=job, run_id=run, verdict="PASS",
+                                               runtime_sha256=report["runtime_sha256"],
+                                               ready_sha256=sha256(encode(ready))),
+            "Execution provenance mismatch")
+
+
+def attest(report, approval=None, trusted_approval_sha256=None, archive=ARCHIVE, logs=LOGS,
+           *, execution_evidence=None):
+    """The independent reviewer retains the approval pin outside the artifact bundle."""
+    approved = False
+    if approval is not None:
+        require(sha256(encode(approval)) == trusted_approval_sha256 and
+                approval["report_sha256"] == sha256(encode(report)) and approval["reviewer"] and
+                approval["execution_provenance"] == approval["verdict"] == "PASS",
+                "Independent approval mismatch")
+        verify_execution(report, execution_evidence, approval.get("execution_evidence_sha256"))
+        require(report["historical"] == verify_archive(archive, logs)
+                and report["runtime_checks"] == behavioral_checks()
+                and report["backend_digest"] == engine_digest(report["model_inventory_digest"])
+                and report["source_commit"] == subprocess.check_output(
+                    ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(), "Unverified evidence")
+        approved = True
+    require(report["schema"] == "hri.audit.v1" and report["source_digest"] == source_digest()
+            and report["modules"] == static_checks() and report["historical"]["hashes"] == 571
+            and report["historical"]["manifests"] == list(PINS) and report["runtime_checks"] ==
+            dict(canary="PASS", differential="PASS", causality="PASS"), "Incomplete checks")
+    body = dict(report=report, approval=approval, anti_leak_verified=approved)
+    return encode(dict(body, sha256=sha256(encode(body))))
+
+
+def verify_attestation(data, inventory, scenario, scoring, trusted_approval_sha256=None,
+                       archive=ARCHIVE, logs=LOGS, *, runtime=None, execution_evidence=None):
+    signed = json.loads(data)
+    expected = evidence(inventory, scenario, scoring, archive, logs, runtime=runtime)
+    require(data == attest(expected, signed["approval"], trusted_approval_sha256, archive, logs,
+                           execution_evidence=execution_evidence),
+            "Attestation mismatch")
+    return signed["anti_leak_verified"]

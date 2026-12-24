@@ -359,7 +359,8 @@ def depth_supported(depth, mask, filtered=None):
 
 
 def invalid(packet, status, occlusion=None):
-    q = PerceptionQuality(False, 0., status, packet.timestamp_s, occlusion)
+    """Accept the legacy occlusion argument without exposing rejected measurements."""
+    q = PerceptionQuality(False, 0., status, packet.timestamp_s)
     return PerceptionState(asset_id=packet.asset_id, quality=q)
 
 

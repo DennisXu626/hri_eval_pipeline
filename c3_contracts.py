@@ -22,7 +22,7 @@ Status = Literal["ok", "partial", "not_found", "occluded", "stale", "timeout",
 ErrorCode = Literal["INVALID_CALL", "BASE_FIXED", "BASE_UNAVAILABLE", "IK_UNREACHABLE",
                     "WORKSPACE", "HAND_LIMIT", "MECHANICAL_STOP", "TRACKING_RESIDUAL",
                     "PHYSICS_FAULT", "NO_DETECTION", "VISION_UNAVAILABLE", "TIMEOUT",
-                    "TOOL_BUDGET", "CLOCK_BUDGET", "PERCEPTION_BUDGET"]
+                    "TOOL_BUDGET", "CLOCK_BUDGET", "PERCEPTION_BUDGET", "PERCEPTION_INFRA_FAILURE"]
 PRESETS = ("open", "relaxed", "pregrasp", "pinch", "tripod", "power")
 
 
@@ -183,19 +183,24 @@ class VisualEstimate:
     pose: Pose | None
     confidence: float
     capture_s: float
-    quality: Literal["VALID", "NO_DETECTION", "OCCLUDED", "STALE", "UNAVAILABLE"]
+    quality: Literal["VALID", "NO_DETECTION", "OCCLUDED", "STALE", "UNAVAILABLE",
+                     "AMBIGUOUS_IDENTITY", "INSUFFICIENT_DEPTH", "TRACK_LOST", "POSE_INCONSISTENT"]
     source: Literal["vision"] = "vision"
 
 
 @dataclass(frozen=True, slots=True)
 class PropagatedEstimate:
-    """Reserved for C3b. Its anchor and inferred pose are never a fresh visual fix."""
+    """An inferred pose is never a fresh visual fix."""
 
     pose: Pose
     anchor_capture_s: float
     propagated_s: float
     arm: Arm
     source: Literal["fk_propagated"] = "fk_propagated"
+    age_s: float = 0.
+    confidence: float = 0.
+    visual_valid: Literal[False] = False
+    requires_visual_reconfirmation: Literal[True] = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +237,9 @@ class ObjectResult:
     keypoints: tuple[tuple[str, tuple[float, float, float]], ...]
     quality: str
     propagated: PropagatedEstimate | None = None
+    requires_visual_reconfirmation: bool = False
+    # True only for a visual fix that established the current in-hand anchor.
+    grasp_anchored: bool = False
 
 
 @dataclass(frozen=True, slots=True)

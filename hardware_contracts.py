@@ -180,7 +180,8 @@ class PerceptionQuality:
             for flag in self.ambiguity_flags))
         return dict(valid=self.valid, confidence=self.confidence, status=self.status,
                     timestamp_s=_number(self.timestamp_s), frame_id=BASE,
-                    occlusion_ratio=self.occlusion_ratio, ambiguity_flags=list(self.ambiguity_flags))
+                    occlusion_ratio=self.occlusion_ratio if self.valid else None,
+                    ambiguity_flags=list(self.ambiguity_flags))
 
 
 @dataclass(frozen=True, slots=True)

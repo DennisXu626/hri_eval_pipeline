@@ -126,7 +126,7 @@ class RobotKinematics:
         offset = SIDES.index(arm) * 7
         return [JOINTS.index(name) for name in ARMS[offset:offset+7]]
 
-    def inverse(self, arm, target, seed_rad):
+    def inverse(self, arm, target, seed_rad, *, elbow_out=True):
         """Bounded damped least squares, with a geometric arm-only Jacobian."""
         indices = self.arm_indices(arm)
         q = np.array(seed_rad, dtype=float)
@@ -137,7 +137,7 @@ class RobotKinematics:
         lo, hi = self.limits[indices].T
         q[indices] = np.clip(q[indices], lo, hi)
         pe = re = float("inf")
-        for _ in range(100):
+        for step in range(100):
             axes = dict.fromkeys(indices)
             current = self._frame(f"{arm}_hand_C_MC", q, axes)
             dp, dr = pose_error(current, target)
@@ -148,6 +148,19 @@ class RobotKinematics:
             jacobian = np.vstack((np.cross(direction, current[:3, 3] - pivot).T, .20 * direction.T))
             delta = jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + .000025 * np.eye(6),
                                                   np.r_[dp, .20 * dr])
+            if elbow_out and arm == "right" and step < 10:
+                # The fourth hinge is the elbow. Differentiate its lateral
+                # position w.r.t. the three shoulder hinges, toward base -Y.
+                # Project onto the 7th right singular vector so the secondary
+                # motion does not change the palm twist to first order.
+                outward = -np.cross(direction[:3], pivot[3] - pivot[:3])[:, 1]
+                null = np.linalg.svd(jacobian)[2][-1]
+                posture = null * np.clip(3. * outward @ null[:3], -.08, .08)
+                # Scale the whole null step near limits. Leave the remaining
+                # iterations exclusively to Cartesian error correction.
+                room = np.where(posture > 0, hi - q[indices], q[indices] - lo)
+                scale = np.min((room - .02) / np.maximum(abs(posture), 1e-10))
+                delta += posture * np.clip(scale, 0., 1.)
             next_q = np.clip(q[indices] + np.clip(delta, -.12, .12), lo, hi)
             if np.max(np.abs(next_q - q[indices])) < 1e-7:
                 break
@@ -156,6 +169,16 @@ class RobotKinematics:
 
     def cartesian_path(self, arm, start, target, joints):
         """Solve bounded Cartesian waypoints before committing any physics tick."""
+        if arm == "right":
+            stop, path = self._path(arm, start, target, joints, elbow_out=True)
+            # With some palm rotations additional abduction pins wrist yaw
+            # against its stop. Replan from the original encoders in that case.
+            low, high = self.limits[self.arm_indices(arm)[-1]]
+            if not stop and all(low + .02 < point[-1] < high - .02 for point in path):
+                return None, path
+        return self._path(arm, start, target, joints, elbow_out=False)
+
+    def _path(self, arm, start, target, joints, *, elbow_out):
         dp, dr = pose_error(start, target)
         pieces = max(1, ceil(np.linalg.norm(dp) / .025), ceil(np.linalg.norm(dr) / .14))
         if pieces > 48:
@@ -174,7 +197,7 @@ class RobotKinematics:
             if not (.08 <= x <= .75 and abs(y) <= .65 and .03 <= z <= .80
                     and np.linalg.norm(waypoint[:3, 3] - other) >= .10):
                 return "WORKSPACE", ()
-            solution = self.inverse(arm, waypoint, q)
+            solution = self.inverse(arm, waypoint, q, elbow_out=elbow_out)
             if solution.joint_rad is None:
                 return "IK_UNREACHABLE", ()
             q[indices] = solution.joint_rad
@@ -182,9 +205,13 @@ class RobotKinematics:
         return None, tuple(path)
 
 
+_FIRMWARE_DIR = ROOT / "assets/vendor/sharpa/wave_01/W01_firmware_joint_limits"
+W01_LOOKUP_TABLES = _FIRMWARE_DIR / "firmware_lookup_tables.py"
+W01_SOFT_LIMITS = _FIRMWARE_DIR / "joint_soft_limits.py"
+
+
 @cache
-def _firmware_constants(name):
-    path = ROOT / "assets/vendor/sharpa/wave_01/W01_firmware_joint_limits" / name
+def _firmware_constants(path):
     result = {}
     for statement in ast.parse(path.read_text(encoding="utf-8-sig")).body:
         if isinstance(statement, ast.AnnAssign):
@@ -203,8 +230,8 @@ class C3HandController(W01Controller):
         self.jids = np.array([model.joint(name).id for name in self.names])
         self.qa = model.jnt_qposadr[self.jids]
         self.aids = np.array([model.actuator(f"{name}_ctrl").id for name in self.names])
-        self.tables = _firmware_constants("firmware_lookup_tables.py")
-        limits = _firmware_constants("joint_soft_limits.py")
+        self.tables = _firmware_constants(W01_LOOKUP_TABLES)
+        limits = _firmware_constants(W01_SOFT_LIMITS)
         self.low = np.maximum(limits["HAND_SOFT_LIMIT_LOWER"], model.jnt_range[self.jids, 0])
         self.high = np.minimum(limits["HAND_SOFT_LIMIT_UPPER"], model.jnt_range[self.jids, 1])
         self.lookup = [(1, 0, "THUMB_CMC"), (3, 2, "THUMB_MCP"), (6, 5, "INDEX_MCP"),

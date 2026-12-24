@@ -10,4 +10,4 @@ evaluation_allowed = false
 backend = "foundation_stereo"
 stereo_scale = 0.5
 evaluation_allowed = true
-implemented = false
+implemented = true

@@ -19,11 +19,13 @@ from PIL import Image, ImageDraw
 from hardware_contracts import BASELINE, DIGITS, HEAD, HEIGHT, WIDTH, EstimatedPose
 from perception import (Budget, K, SyntheticPerceptionBackend, VisionPacket, backproject, canonical_pose,
                         depth_from_disparity, depth_supported, encode, invalid, png,
-                        pose_matrix, pose_state, require, rigid, robot_masks, transform_points,
+                        pose_matrix, pose_state, require, rigid, robot_links, robot_masks, transform_points,
                         triangulate, verify_public)
 from perception_assets import sha256
 
 HAND_MIN_SCORE = .40
+HELD_MIN_SCORE = .38
+FK_OBJECT_MIN_SUPPORT = .40
 
 
 def read_packet(root, name):
@@ -148,9 +150,17 @@ def metric_match(cloud, vertices):
     return float(np.exp(-penalty.mean()))
 
 
-def associate(p, depth, left, right, vertices=None):
+def associate(p, depth, left, right, vertices=None, diagnostic=None):
     """Pair distinct SAM masks by measured epipolar support, size and model scores."""
     ranked = []
+    # Hand pairing and legacy packets retain their original association rules.
+    fk_object = vertices is not None and p.robot_state is not None
+    min_support = FK_OBJECT_MIN_SUPPORT if fk_object else .35
+    stereo_supported = False
+    if diagnostic is not None:
+        # No pair yet. Preserve the largest available area in each eye.
+        diagnostic.update(mask_px=[max((int(mask.sum()) for mask, _ in eye), default=0)
+                                   for eye in (left, right)], association_support=None)
     for a, sa in left:
         y, x, u = stereo_pixels(p, a, depth)
         if len(y) < max(100, .25*a.sum()):
@@ -159,8 +169,12 @@ def associate(p, depth, left, right, vertices=None):
             match = b[y, u]
             count = match.sum()
             support = min(count/len(y), count/b.sum()) if b.any() else 0.
-            if count < 100 or support < .35:
+            if diagnostic is not None and (diagnostic["association_support"] is None or
+                                           support > diagnostic["association_support"]):
+                diagnostic.update(mask_px=[int(a.sum()), int(b.sum())], association_support=float(support))
+            if count < 100 or support < min_support:
                 continue
+            stereo_supported = True
             fit = 1.
             if vertices is not None:
                 cloud = cloud_inliers(p, depth, y[match], x[match])
@@ -169,15 +183,48 @@ def associate(p, depth, left, right, vertices=None):
                     continue
             score = min(sa, sb)
             rank = .4*support + .35*fit + .25*score
-            ranked.append((rank, [a, b], score))
+            ranked.append((rank, [a, b], score, support))
     if not ranked:
-        return None, 0., "NO_DETECTION" if not left or not right else "POSE_INCONSISTENT"
+        # A supported pair rejected on metric size is still inconsistent.
+        missing = not left or not right or (fk_object and not stereo_supported)
+        return None, 0., "NO_DETECTION" if missing else "POSE_INCONSISTENT"
     ranked.sort(key=lambda row: row[0], reverse=True)
-    best, masks, score = ranked[0]
-    for rank, other, _ in ranked[1:]:
+    best, masks, score, support = ranked[0]
+    if diagnostic is not None:
+        diagnostic.update(mask_px=[int(mask.sum()) for mask in masks],
+                          association_support=float(support), detection_score=float(score))
+    for rank, other, _, _ in ranked[1:]:
         if best-rank < .045 and any((a & b).sum() < .7*(a | b).sum() for a, b in zip(masks, other)):
             return None, 0., "AMBIGUOUS_IDENTITY"
     return masks, score, "VALID"
+
+
+def fk_silhouette(p, eye, shape, margin=0.):
+    """Project the same FK capsules independently of holes in stereo depth."""
+    import cv2
+    image = np.zeros(shape, np.uint8)
+    camera = np.linalg.inv(p.T_base_from_left)
+    camera[0, 3] -= eye*p.baseline_m
+    angles = np.arange(32)*(2*np.pi/32)
+    for a, b, radius in robot_links(p.robot_state):
+        radius += margin
+        ends = np.array([a, b]) @ camera[:3, :3].T + camera[:3, 3]
+        if ends[:, 2].min() <= radius:
+            continue
+        # A capsule is the convex hull of two spheres. Project their tangent
+        # circles, not a bounding rectangle that could include nearby objects.
+        distance = np.linalg.norm(ends, axis=1, keepdims=True)
+        axis = ends/distance
+        u = np.cross(axis, [1., 0., 0.])
+        u /= np.linalg.norm(u, axis=1, keepdims=True)
+        v = np.cross(axis, u)
+        ring = u[:, None]*np.cos(angles)[:, None] + v[:, None]*np.sin(angles)[:, None]
+        slope = radius/np.sqrt(distance**2-radius**2)
+        rays = axis[:, None] + slope[:, None]*ring
+        uvz = rays.reshape(-1, 3) @ np.asarray(p.K).T
+        points = np.rint(uvz[:, :2]/uvz[:, 2:]).astype(np.int32)
+        cv2.fillConvexPoly(image, cv2.convexHull(points), 1)
+    return image.astype(bool)
 
 
 class GroundedSAM2:
@@ -250,6 +297,66 @@ class GroundedSAM2:
         # Same-frame re-registration only needs a fresh object proposal.
         if not retry:
             self.robot = list(robot_masks(p, depth)) if p.robot_state is not None else []
+            self.mask_rejections = []
+        rejected = [0, 0]
+        silhouettes = {}
+        supported = {}
+
+        def measured_pixels(eye):
+            if eye not in supported:
+                valid = np.isfinite(depth) & (depth > 0)
+                if eye:
+                    y, _, u = stereo_pixels(p, valid, depth)
+                    valid.fill(False)
+                    valid[y, u] = True
+                supported[eye] = valid
+            return supported[eye]
+
+        def silhouette(eye, margin):
+            if (eye, margin) not in silhouettes:
+                silhouettes[eye, margin] = fk_silhouette(p, eye, depth.shape, margin)
+            return silhouettes[eye, margin]
+
+        def robot_self(mask, eye):
+            area = int(mask.sum())
+            measured = int(np.count_nonzero(mask & self.robot[eye]))
+            # A projected silhouette alone cannot veto an object in front of a link.
+            if measured < .5*area:
+                return False
+            remaining = area-measured
+            if remaining >= 100 or remaining > .1*area:
+                # Do not explain away a substantial measured non-robot surface
+                # just because it lies inside the projected silhouette.
+                valid = mask & measured_pixels(eye)
+                count = np.count_nonzero(valid)
+                if count < 100 or np.count_nonzero(valid & self.robot[eye]) < .9*count:
+                    return False
+                residual = mask & ~self.robot[eye] & ~silhouette(eye, 0.)
+                if np.count_nonzero(residual) > .1*area:
+                    return False
+                # Allow the 8 mm visibility tolerance only at the boundary.
+                residual &= ~silhouette(eye, .008)
+                remaining = int(np.count_nonzero(residual))
+                if remaining >= 100:
+                    # On a nearly fully measured link, scattered edge pixels
+                    # need not form an object. Keep any connected 100 px patch.
+                    if measured < .95*area:
+                        return False
+                    import cv2
+                    _, _, stats, _ = cv2.connectedComponentsWithStats(residual.astype(np.uint8))
+                    if stats[1:, cv2.CC_STAT_AREA].max() >= 100:
+                        return False
+            rejected[eye] = max(rejected[eye], area)
+            self.mask_rejections.append(dict(reason="ROBOT_SELF_MASK", eye=HEAD[eye],
+                                             mask_px=area, measured_px=measured, remaining_px=remaining))
+            return True
+
+        def object_candidates(boxes, eye):
+            candidates = segment(boxes)
+            if p.robot_state is None:
+                return candidates
+            return [(mask, score) for mask, score in candidates if not robot_self(mask, eye)]
+
         objects, hands = [], []
         for i, eye in enumerate(HEAD):
             rgb = getattr(p, eye)
@@ -273,11 +380,12 @@ class GroundedSAM2:
                 boxes = [(self.boxes[eye], self.scores[eye])]
             else:
                 boxes = proposals(rgb, p.object_prompt, tiles=True)
-            objects.append(segment(boxes))
+            objects.append(object_candidates(boxes, i))
 
         if not retry:
             self.hand_pair = associate(p, depth, *hands)
-        result = associate(p, depth, *objects, mesh[0])
+        self.association = {}
+        result = associate(p, depth, *objects, mesh[0], self.association)
         if result[0] is None and (objects[0] or objects[1]):
             # One bounded cross-eye rescue. A projected box is only a prompt:
             # require fresh SAM evidence and repeat all geometric checks.
@@ -286,6 +394,10 @@ class GroundedSAM2:
             for i in (0, 1):
                 seeds = []
                 for mask, score in original[1-i][:3]:
+                    # Rescue inherits its seed score. A sub-floor seed cannot
+                    # verify a grasp, even if prompted SAM redraws it perfectly.
+                    if p.robot_state is not None and score < HELD_MIN_SCORE:
+                        continue
                     keep = mask[y, u if i == 0 else x]
                     if keep.sum() >= 100:
                         target = np.zeros_like(mask)
@@ -293,8 +405,16 @@ class GroundedSAM2:
                         seeds.append((mask_box(target), score))
                 if seeds:
                     timed("sam2", self.predictor.set_image, getattr(p, HEAD[i]))
-                    objects[i].extend(segment(seeds))
-            result = associate(p, depth, *objects, mesh[0])
+                    objects[i].extend(object_candidates(seeds, i))
+            result = associate(p, depth, *objects, mesh[0], self.association)
+        if p.robot_state is not None and result[2] == "NO_DETECTION":
+            if not any(objects):
+                self.association.update(mask_px=rejected)
+            for eye, link in zip(HEAD, self.robot):
+                if eye in self.boxes:
+                    x, y, u, v = self.boxes[eye].astype(int)
+                    if link[y:v+1, x:u+1].any():
+                        return None, 0., "OCCLUDED"
         masks, score, _ = result
         if masks is not None:
             self.scores = dict.fromkeys(HEAD, score)
@@ -522,17 +642,20 @@ def cad_depth(mesh, pose, k, baseline, shape):
     return result
 
 
-def reprojection(p, pose, mesh, masks, depth, robot):
+def reprojection(p, pose, mesh, masks, depth, robot, diagnostic=None):
     overlaps = []
     for i, observed in enumerate(masks):
         predicted = cad_depth(mesh, pose, p.K, i*p.baseline_m, depth.shape)
         projected = np.isfinite(predicted)
         if i == 0:
             measured = np.isfinite(depth) & (depth > 0)
-            hidden = projected & (robot[0] | (measured & ~observed & (depth < predicted-.008)))
+            nearer = measured & ~observed & (depth < predicted-.008)
+            hidden = projected & (robot[0] | nearer)
             ratio = float(hidden.sum()/max(1, projected.sum()))
             # Project measured foreground to the right, never copy left pixel coordinates.
-            y, x, u = stereo_pixels(p, hidden, depth)
+            # FK already has its own right-eye projection. Reproject only
+            # measured foreground, not dilated left capsule boundaries.
+            y, x, u = stereo_pixels(p, projected & nearer, depth)
             foreground = robot[1].copy()
             foreground[y, u] = True
             supported = observed & measured & projected & ~hidden
@@ -542,15 +665,20 @@ def reprojection(p, pose, mesh, masks, depth, robot):
             hidden = foreground
         visible = projected & ~hidden
         overlaps.append(float((visible & observed).sum()/max(1, (visible | observed).sum())))
+    if diagnostic is not None:
+        diagnostic.update(iou=overlaps, depth_px=len(residual), depth_fit=fit, hidden_ratio=ratio)
     return min(overlaps), fit, ratio
 
 
-def consistency(packet, candidate, mesh, masks, depth, robot=None, symmetry="identity"):
+def consistency(packet, candidate, mesh, masks, depth, robot=None, symmetry="identity", diagnostic=None):
     """Reject a weak or indistinguishable direction, never commit a speculative flip."""
     if robot is None:
         robot = np.zeros((2, *depth.shape), bool)
-    overlap, fit, ratio = reprojection(packet, candidate, mesh, masks, depth, robot)
+    overlap, fit, ratio = reprojection(packet, candidate, mesh, masks, depth, robot, diagnostic)
     if ratio > .85 or min(overlap, fit) < .5:
+        if diagnostic is not None:
+            diagnostic["reason"] = ("OCCLUDED" if ratio > .85 else "IOU" if overlap < .5
+                                    else "DEPTH_SUPPORT" if diagnostic["depth_px"] < 80 else "DEPTH_FIT")
         return 0., ratio
     vertices = mesh[0]
     # Rotate about the oriented box centre, not the asset origin. Metadata
@@ -569,9 +697,44 @@ def consistency(packet, candidate, mesh, masks, depth, robot=None, symmetry="ide
         if np.min(vertices @ alternative[2, :3] + alternative[2, 3]) <= 0:
             continue
         other, support, hidden = reprojection(packet, alternative, mesh, masks, depth, robot)
-        if hidden <= .85 and .7*(overlap-other) + .3*(fit-support) < .035:
+        margin = .7*(overlap-other) + .3*(fit-support)
+        if hidden <= .85 and diagnostic is not None:
+            previous = diagnostic["reversal_margin"]
+            diagnostic["reversal_margin"] = margin if previous is None else min(previous, margin)
+        if hidden <= .85 and margin < .035:
+            if diagnostic is not None:
+                diagnostic["reason"] = "REVERSAL_MARGIN"
             return 0., ratio
     return min(overlap, fit), ratio
+
+
+def object_visibility(packet, segmenter, masks):
+    """Only hardware FK can explain occlusion or corroborate a grasp."""
+    if packet.robot_state is None or not isinstance(segmenter, GroundedSAM2) or segmenter.robot is None:
+        return None, False
+    # The capsules are conservative. Exclude missing silhouette pixels but
+    # preserve SAM evidence at the pinch. A fully covered target is not a pinch.
+    robot = segmenter.robot
+    covered = np.count_nonzero(robot[0] & masks[0])
+    if covered > .85 * np.count_nonzero(masks[0]):
+        return robot, False
+    return [link & ~mask for link, mask in zip(robot, masks)], covered > 0
+
+
+def verified_confidence(score, agreement, diagnostic, held):
+    """A borderline box needs independent, directional stereo evidence at the grasp."""
+    iou = diagnostic["iou"]
+    bilateral = min(iou) if iou and len(iou) == 2 else 0.
+    required_support = FK_OBJECT_MIN_SUPPORT if bilateral >= .70 else .75
+    if (held and HELD_MIN_SCORE <= score < .5 and agreement >= .5
+            and bilateral >= .5
+            and (diagnostic["depth_fit"] or 0.) >= .85
+            and (diagnostic["association_support"] or 0.) >= required_support
+            and (diagnostic["reversal_margin"] or 0.) >= .035):
+        # Sparse matches on a thin object gate pairing. Once both views
+        # verify the CAD pose, use the weaker of bilateral IoU and depth fit.
+        return agreement
+    return min(score, agreement)
 
 
 class Engine(SyntheticPerceptionBackend):
@@ -599,15 +762,24 @@ class Engine(SyntheticPerceptionBackend):
 
     def update(self, p):
         self.timings = dict.fromkeys(("stereo", "dino", "sam2", "foundationpose", "hand"), 0.)
+        # Evaluator side channel only. Never attach candidates or metrics to PerceptionState.
+        self.rejections = []
         self.hand, self.masks, self.depth = {}, None, None
         self.mode = "tracking" if self.tracker.tracking else "registration"
         hand_pose = None
+        first_status = None
 
-        def lost(status, ratio=None):
+        def lost(status):
+            # A fresh registration can recover a warm failure. A missing or
+            # self-only retry must not make a rejected pose propagatable.
+            if first_status == "POSE_INCONSISTENT" and status in ("NO_DETECTION", "OCCLUDED", "INSUFFICIENT_DEPTH"):
+                status = first_status
+            if first_status == "OCCLUDED" and status == "NO_DETECTION":
+                status = first_status
             self.tracker.reset()
             self.segmenter.reset()
             self.last = None
-            return replace(invalid(p, status, ratio), estimated_receiver_hand=hand_pose)
+            return replace(invalid(p, status), estimated_receiver_hand=hand_pose)
 
         if not self.begin(p):
             self.palm = None
@@ -624,13 +796,20 @@ class Engine(SyntheticPerceptionBackend):
         # At most one same-frame re-registration after a failed warm update.
         # Even a fresh registration must be continuous with the last accepted pose.
         for attempt in range(2 if self.tracker.tracking else 1):
+            diagnostic = dict(mask_px=[0, 0], association_support=None, detection_score=None,
+                              confidence=None, iou=None, depth_px=None, depth_fit=None,
+                              hidden_ratio=None, reversal_margin=None)
+            self.rejections.append(diagnostic)
             if attempt:
+                if grounded and p.robot_state is not None:
+                    first_status = status
                 self.mode = "registration"
                 self.tracker.reset()
                 self.segmenter.reset()
             if grounded:
                 self.masks, score, status = self.segmenter.update(
                     p, self.timed, self.depth, mesh, retry=bool(attempt))
+                diagnostic.update(self.segmenter.association)
                 if not attempt:
                     self.hand, hand_pose = self.timed("hand", receiving_hand, p, self.depth,
                                                       self.segmenter.hand_pair, self.segmenter.robot,
@@ -638,27 +817,33 @@ class Engine(SyntheticPerceptionBackend):
                     self.palm = self.hand.get("palm", {}).get("position_m")
             else:
                 self.masks, score, status = self.segmenter.update(p, self.timed)
-            ratio = None
             if self.masks is None:
+                diagnostic["reason"] = "ASSOCIATION" if status == "POSE_INCONSISTENT" else status
                 continue
+            diagnostic.update(mask_px=[int(mask.sum()) for mask in self.masks], detection_score=float(score))
             try:
                 candidate = self.timed("foundationpose", self.tracker.update, p, self.depth, self.masks[0])
                 if candidate is None:
                     status = "INSUFFICIENT_DEPTH"
+                    diagnostic["reason"] = status
                     continue
-                # Only measured foreground depth can occlude CAD, not an arm proposal.
+                robot, held = object_visibility(p, self.segmenter, self.masks)
                 overlap, ratio = self.timed("foundationpose", consistency, p, candidate, mesh,
-                                            self.masks, self.depth, None, self.asset["symmetry"])
+                                            self.masks, self.depth, robot, self.asset["symmetry"], diagnostic)
+                confidence = verified_confidence(score, overlap, diagnostic, held)
+                diagnostic["confidence"] = float(confidence)
                 t = rigid(np.asarray(p.T_base_from_left) @ candidate)
             except ValueError:
                 status = "POSE_INCONSISTENT"
+                diagnostic["reason"] = "INVALID_CANDIDATE"
                 continue
             if ratio > .85:
-                return lost("OCCLUDED", ratio)
+                diagnostic["reason"] = "OCCLUDED"
+                return lost("OCCLUDED")
             # Evaluate every supported pair, but never commit a weak detection or pose.
-            confidence = min(score, overlap)
             if confidence < .5:
                 status = "POSE_INCONSISTENT"
+                diagnostic.setdefault("reason", "CONFIDENCE")
                 continue
             if self.last is not None:
                 delta = self.last[:3, :3].T @ t[:3, :3]
@@ -671,10 +856,12 @@ class Engine(SyntheticPerceptionBackend):
                     cosine = max(cosine, (np.trace(rolled)-1)/2)
                 if np.linalg.norm(self.last[:3, 3]-t[:3, 3]) > .12 or cosine < .5:
                     status = "TRACK_LOST"
+                    diagnostic["reason"] = status
                     continue
+            self.rejections.clear()
             self.last, self.tracker.tracking = t, True
             return pose_state(p, t, confidence, self.asset["symmetry"], ratio, hand_pose)
-        return lost(status, ratio)
+        return lost(status)
 
 
 @contextmanager

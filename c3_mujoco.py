@@ -1,6 +1,7 @@
 """Private fixed-base simulator. Public reads carry hardware measurements only."""
 
 from math import ceil
+import os
 from pathlib import Path
 
 import mujoco as mj
@@ -8,6 +9,7 @@ import numpy as np
 from c3_robot import C3HandController
 
 from c3_contracts import RobotCapabilities
+from c3_receiver import Receiver, ReceiverPlan
 from c3_robot import RobotKinematics
 from hardware_contracts import HANDS, HEAD, HEIGHT, JOINTS, SIDES, WIDTH, HardwareObservation
 from mujoco_sensors import PadSampler, RobotSensors, overlay_xml, render_view
@@ -18,15 +20,21 @@ ARM_RATE_RAD_S = .85
 HAND_RATE_RAD_S = 1.25
 ARM_MAX_TICKS = 200
 HAND_MAX_TICKS = 100
-SCENE = Path("D:/Logs/HRI-Eval/milestone_c/c1_latest/private/scene.xml")
-NEUTRAL_ARM = ((-.8, .30, 0., 1., 0., 0., 0.), (-.8, -.30, 0., 1., 0., 0., 0.))
+SCENE = Path(os.environ.get("C3_SCENE_XML", "D:/Logs/HRI-Eval/milestone_c/c1_latest/private/scene.xml"))
+CALIBRATION = SCENE.with_name("execution.json")
+# Shoulder roll clears the stereo view at reset. Yaw seeds the redundant arm IK
+# with the elbow clear of more of that view during descent. Fixed across scenes.
+NEUTRAL_ARM = ((-.8, .30, 0., 1., 0., 0., 0.), (-.8, -.80, -1.1, 1., 0., 0., 0.))
 _WARNINGS = (mj.mjtWarning.mjWARN_BADQACC, mj.mjtWarning.mjWARN_BADQVEL, mj.mjtWarning.mjWARN_BADQPOS)
 
 
 class C3MuJoCo:
     capabilities = RobotCapabilities()
 
-    def __init__(self, scene=SCENE, *, seed=0, render=True):
+    def __init__(self, scene=SCENE, *, seed=0, render=True, receiver_plan=ReceiverPlan()):
+        self.sensor_listener = None
+        self._physics_listener = None
+        self._receiver_plan = receiver_plan
         self._model = model = mj.MjModel.from_xml_path(str(scene))
         has_head = tuple(mj.mj_name2id(model, mj.mjtObj.mjOBJ_CAMERA, name) >= 0 for name in HEAD)
         if has_head == (False, False):
@@ -64,8 +72,8 @@ class C3MuJoCo:
             data.qpos[hand.qa] = self._hand_targets[side]
             hand.command = self._hand_targets[side].copy()
         data.ctrl[self._sensors.aids] = data.qpos[self._sensors.qa]
-        # The nominal receiver uses the stationary mocap pose in the scene.
-        # No receiver clock, object chase, contact monitor, or load yielding.
+        self._receiver = Receiver(model, CALIBRATION, self._receiver_plan)
+        self._receiver.apply(data, self._receiver.x, 0.)
         mj.mj_forward(model, data)
         self._ticks = 0
         self._fault = False
@@ -124,6 +132,7 @@ class C3MuJoCo:
         overloaded = False
         aids = self._sensors.aids
         limits = np.max(np.abs(model.actuator_forcerange[aids]), axis=1)
+        self._receiver.command(model, data)
         for i in range(SUBSTEPS):
             if arm_target is not None:
                 arm_aids = self._arm_actuators[side]
@@ -133,7 +142,10 @@ class C3MuJoCo:
                 hand.update(data, self._hand_targets[hand_side], .001,
                             contact_guard=False, return_contacts=False)
             ms = self._ticks * SUBSTEPS + i
+            self._receiver.step(data, i+1)
             mj.mj_step(model, data)
+            if self._physics_listener is not None:
+                self._physics_listener(model, data)
             self._pads.sample(model, data, ms * .001)
             if abs(data.time - (ms + 1) * .001) > 1e-8 or any(data.warning[w].number for w in _WARNINGS):
                 self._fault = True
@@ -146,6 +158,8 @@ class C3MuJoCo:
             overloaded |= self._overload_steps >= 100
         self._ticks += 1
         mj.mj_forward(model, data)
+        if self.sensor_listener is not None:
+            self.sensor_listener()
         return "MECHANICAL_STOP" if overloaded or any(w.saturated for w in self.pads()) else None
 
     def _stop_motion(self):
@@ -163,16 +177,55 @@ class C3MuJoCo:
         points = np.array([command, *path])
         distances = np.r_[0., np.cumsum(np.max(np.abs(np.diff(points, axis=0)), axis=1))]
         drive_ticks = ceil(distances[-1] / (ARM_RATE_RAD_S * CONTROL_S))
+        loaded = sum(np.linalg.norm(w.force_n) >= .2 for w in self.pads()
+                     if w.pad in ("right_thumb_elastomer", "right_index_elastomer")
+                     and not w.saturated) == 2
+        # Preserve the vertical lift's full dwell for the stationary hold.
+        # Only the oblique approach and free-arm sweep may settle early.
+        approach = False
+        insertion = False
+        if loaded and side == "right" and 0 < drive_ticks <= 25:
+            q = np.array(self.joints().position_rad)
+            start = self.kinematics.palm(side, q)[:3, 3]
+            q[self.kinematics.arm_indices(side)] = path[-1]
+            delta = self.kinematics.palm(side, q)[:3, 3] - start
+            if delta[0] > .002:
+                insertion = abs(delta[2]) < .25 * delta[0]
+                approach = not insertion
+        early_settle = approach or (side == "left" and (loaded or drive_ticks <= 20))
+        # Ease into short right-arm displacements over 80 ms. A step to
+        # full speed at lift-off can overload the index pad tangentially.
+        # This retimes only waypoints, leaving servo and safety limits intact.
+        ramp = 4 if side == "right" and 0 < distances[-1] < .25 else 0
+        drive_ticks += ramp // 2
         settle_ticks = min(50, ARM_MAX_TICKS - drive_ticks)
+        if insertion:
+            # A quintic peaks at 1.875 times mean speed. Double the drive
+            # within the same time budget to ease to rest below the rate cap.
+            settle_ticks -= drive_ticks
+            drive_ticks *= 2
         if drive_ticks > ARM_MAX_TICKS - 15 or drive_ticks + settle_ticks > ticks:
             return "CLOCK_BUDGET"
         for i in range(1, drive_ticks + settle_ticks + 1):
-            progress = min(i * ARM_RATE_RAD_S * CONTROL_S, distances[-1])
+            if insertion:
+                u = min(i / drive_ticks, 1.)
+                progress = distances[-1] * u**3 * (10 - 15*u + 6*u*u)
+            else:
+                elapsed = i*i/(2*ramp) if i < ramp else i - ramp/2
+                progress = min(elapsed * ARM_RATE_RAD_S * CONTROL_S, distances[-1])
             target = np.array([np.interp(progress, distances, column) for column in points.T])
             stop = self._advance_tick(side, target)
             if stop:
                 self._stop_motion()
                 return stop
+            # Avoid accumulating creep at rest during loaded transport.
+            # Keep the 15-tick minimum, full fallback and normal Cartesian checks.
+            if early_settle and i >= drive_ticks + 15:
+                joints = self.joints()
+                indices = self.kinematics.arm_indices(side)
+                if (np.max(abs(np.asarray(joints.position_rad)[indices] - target)) <= .0005
+                        and np.max(abs(np.asarray(joints.velocity_rad_s)[indices])) <= .005):
+                    break
         return None
 
     def run_hand(self, side, target, ticks):
