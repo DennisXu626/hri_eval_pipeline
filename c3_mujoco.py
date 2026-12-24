@@ -31,14 +31,16 @@ _WARNINGS = (mj.mjtWarning.mjWARN_BADQACC, mj.mjtWarning.mjWARN_BADQVEL, mj.mjtW
 class C3MuJoCo:
     capabilities = RobotCapabilities()
 
-    def __init__(self, scene=SCENE, *, seed=0, render=True, receiver_plan=ReceiverPlan()):
+    def __init__(self, scene=SCENE, *, seed=0, render=True, receiver_plan=ReceiverPlan(), scene_xml=None):
         self.sensor_listener = None
         self._physics_listener = None
         self._receiver_plan = receiver_plan
-        self._model = model = mj.MjModel.from_xml_path(str(scene))
+        self._model = model = (mj.MjModel.from_xml_path(str(scene)) if scene_xml is None
+                               else mj.MjModel.from_xml_string(scene_xml))
         has_head = tuple(mj.mj_name2id(model, mj.mjtObj.mjOBJ_CAMERA, name) >= 0 for name in HEAD)
         if has_head == (False, False):
-            overlay = overlay_xml(Path(scene).read_bytes()).decode("utf8")
+            source = Path(scene).read_bytes() if scene_xml is None else scene_xml.encode("utf8")
+            overlay = overlay_xml(source).decode("utf8")
             self._model = model = mj.MjModel.from_xml_string(overlay)
         if (model.opt.timestep != .001 or model.body("pelvis").jntnum[0]
                 or any(mj.mj_name2id(model, mj.mjtObj.mjOBJ_CAMERA, n) < 0 for n in HEAD)):

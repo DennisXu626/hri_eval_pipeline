@@ -11,3 +11,33 @@ backend = "foundation_stereo"
 stereo_scale = 0.5
 evaluation_allowed = true
 implemented = true
+
+[budget]
+episode_input_tokens = 64000
+episode_output_tokens = 8000
+decision_input_tokens = 24576
+decision_output_tokens = 1152
+max_output_tokens = 384
+campaign_retry_attempts = 48
+
+[models.gpt-4o]
+input_usd_per_million = "2.50"
+output_usd_per_million = "10.00"
+chat_fallback = true
+# Exact snapshot IDs covered by the same rate. Unlisted snapshots fail preflight.
+snapshots = ["gpt-4o-2024-11-20", "gpt-4o-2024-08-06"]
+
+[models."gpt-6.1-terra"]
+input_usd_per_million = "1.25"
+output_usd_per_million = "5.00"
+reasoning = "low"
+
+[models."gpt-6.2-sol"]
+input_usd_per_million = "2.50"
+output_usd_per_million = "10.00"
+reasoning = "low"
+
+[models."gpt-6.3-astra"]
+input_usd_per_million = "10.00"
+output_usd_per_million = "40.00"
+reasoning = "low"

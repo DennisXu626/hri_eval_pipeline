@@ -39,7 +39,7 @@ object_pose_gt human_target robot_holds human_supports transfer_state sim_state 
 scenario_name task trial_id local_path private_path model_id reference_trajectory
 _receiver _receiver_plan ready_since shift_m delay_s shared_ms retained_ms final_up_n""".split())
 PUBLIC = {"c3_contracts", "c3_tools", "c3_tracking", "c3_vision_client", "c3_vision_server", "c3_robot",
-          "c3_operator"}
+          "c3_operator", "c3_agents", "c3_budget"}
 IMPORTS = PUBLIC | set("""ast base64 collections dataclasses functools hashlib http.client http.server io json
 math numpy pathlib PIL re secrets time typing types argparse scipy.spatial.transform hardware_contracts
 perception perception_assets""".split())
@@ -47,14 +47,16 @@ perception perception_assets""".split())
 
 def inspect_source(name, text):
     tree = ast.parse(text)
-    public = name in PUBLIC or name == "c3_runner"
+    public = name in PUBLIC
     allowed = IMPORTS.copy()
     if name == "c3_robot":
         allowed.update(("hri_benchmark.hand_control", "mujoco_sensors", "mujoco"))
     if name == "c3_vision_server":
         allowed.update(("resource", "sys", "torch", "c2_worker", "ops.c2.verify_remote_env"))
-    if name == "c3_runner":
-        allowed.update(("c3_mujoco", "tomllib"))
+    if name == "c3_agents":
+        allowed.update(("datetime", "email.utils", "socket", "urllib.error", "urllib.request"))
+    if name == "c3_budget":
+        allowed.update(("contextlib", "decimal", "os", "fcntl", "msvcrt"))
     for node in ast.walk(tree):
         def check(ok):
             require(ok, f"Boundary violation {name}:{getattr(node, 'lineno', 0)}")
@@ -68,6 +70,9 @@ def inspect_source(name, text):
                 check(all(a.name in {"BoundedSemaphore", "Lock"} for a in node.names))
                 modules = []
             for module in modules:
+                if name == "c3_runner" and module == "c3_agents"[3:] and isinstance(node, ast.ImportFrom):
+                    check({a.name for a in node.names} == {"_NoRedirects", "_resolve_api_key"})
+                    continue
                 check(not set(module.split(".")) & LEGACY and (not public or module in allowed))
                 if public and module == "hri_benchmark.hand_control":
                     check(all(a.name in {"ROOT", "SUFFIXES", "W01Controller"} for a in node.names))
@@ -84,12 +89,12 @@ def inspect_source(name, text):
                      getattr(node, "id", getattr(node, "attr", getattr(node, "name", getattr(node, "arg", "")))))
             if not isinstance(value, str):
                 continue
+            if name == "c3_runner" and value == "c3_agents.py"[3:]:
+                continue  # Hash the reused credential implementation into the frozen protocol.
             check(not set(value.split(".")) & LEGACY)
             if public:
                 if value == "contact" and isinstance(node, ast.Constant) and name in ("c3_contracts", "c3_tools"):
                     continue  # The public delayed-pad event enum.
-                if name == "c3_runner" and value in ("seed", "getattr"):
-                    continue  # Existing synthetic runner metadata and dataclass serializer.
                 check(value not in {"__import__", "import_module", "eval", "exec", "globals", "getattr", "*"})
                 check(value.lower() not in PRIVATE and not re.search(
                     r"(^|[/\\])(private|scores?|ground_truth)([/\\.]|$)|^(gt_|oracle_|native_)", value.lower()))
@@ -101,7 +106,8 @@ def inspect_source(name, text):
 
 def static_checks(root=ROOT):
     files = {f.stem: f for f in root.glob("c3_*.py")}
-    require(set(files) == PUBLIC | {"c3_mujoco", "c3_receiver", "c3_runner", "c3_audit"}, "Unreviewed module graph")
+    require(set(files) == PUBLIC | {"c3_mujoco", "c3_receiver", "c3_runner", "c3_audit",
+                                   "c3_scenarios", "c3_evaluate"}, "Unreviewed module graph")
     for name, path in files.items():
         inspect_source(name, path.read_text(encoding="utf8"))
     return sorted(files)

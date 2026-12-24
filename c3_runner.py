@@ -1,17 +1,26 @@
-"""Bounded offline Level-1 runner. Binary attachments are hashed in transcripts."""
+"""Run the fixed-base C3 benchmark, quote a matrix, or probe provider capabilities."""
 
 import argparse
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from hashlib import sha256
 import json
+import os
+import re
+import shutil
 from pathlib import Path
 from time import monotonic
 import tomllib
+from urllib.parse import urlsplit
 
-from c3_contracts import AtomicCall
-from c3_mujoco import C3MuJoCo
+from c3_agents import (ModelProfile, OpenAIC3Agent, OpenAITransport, ProviderCircuit,
+                       ProviderFailure, ScriptedC3Agent, packed, probe_contexts)
+from c3_budget import BudgetLedger, BudgetStop, HARD_CAP, MICRO, Price, exclusive, quote, usd_to_micro
+from c3_contracts import AtomicCall, AtomicResult, tool_schemas
+from c3_evaluate import PhysicsTrace, score_episode, write_json
+from c3_scenarios import BaselineReceiverHook, SCENARIOS, SEEDS, make_platform, scenario_spec
+from c3_mujoco import C3MuJoCo, CALIBRATION, SCENE
 from c3_tools import CIMockVision, CISGBMVision, C3Tools
-from c3_vision_client import VisionClient
+from c3_vision_client import PerceptionInfraFailure, VisionClient, engine_digest
 
 WALL_LIMIT_S = 12 * 60
 PROFILES = Path(__file__).with_name("profiles_c3.toml")
@@ -109,7 +118,7 @@ def load_vision(name, *, evaluation=False, connection=None):
     return {"ci_mock": CIMockVision, "ci_sgbm": CISGBMVision}[name]()
 
 
-def main():
+def _legacy_main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vision", choices=("ci_mock", "ci_sgbm"), default="ci_mock")
     parser.add_argument("--seed", type=int, default=0)
@@ -119,5 +128,530 @@ def main():
                           SyntheticC3Agent(), seed=args.seed).to_json())
 
 
+
+MAX_TELEMETRY_BYTES = 32 * 1024**2
+PREFLIGHT_CAP = 400_000
+
+
+def _load(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _digest(value):
+    return sha256(packed(value).encode()).hexdigest()
+
+
+def model_config():
+    cfg = tomllib.loads(PROFILES.read_text(encoding="utf-8"))
+    models, prices = {}, {}
+    for name, item in cfg["models"].items():
+        try:
+            price = Price(usd_to_micro(item["input_usd_per_million"]),
+                          usd_to_micro(item["output_usd_per_million"]))
+        except KeyError:
+            raise ValueError(f"Missing pricing for {name}") from None
+        models[name] = ModelProfile(name, item.get("reasoning"), item.get("endpoint", "responses"),
+                                    item.get("chat_fallback", False), cfg["budget"]["max_output_tokens"],
+                                    snapshots=tuple(item.get("snapshots", ())), price=price)
+        prices[name] = price
+    return models, prices, cfg["budget"]
+
+
+def _verify_prices(models, prices):
+    for name, profile in models.items():
+        if name != profile.name:
+            raise ValueError("Requested tier does not match the model profile")
+        profile.verify_price(prices.get(name))
+
+
+def matched_matrix(models, scenarios, seeds):
+    # Frozen round-robin within matched blocks so each model sees each order.
+    return [dict(id=f"e{block:02d}-{name}", model=name, spec=asdict(scenario_spec(scenario, seed)))
+            for block, (scenario, seed) in enumerate((s, seed) for s in scenarios for seed in seeds)
+            for name in models[block % len(models):] + models[:block % len(models)]]
+
+
+def _frozen_sources():
+    from c3_audit import source_digest
+    return dict(source=source_digest(), scene=sha256(SCENE.read_bytes()).hexdigest(),
+                calibration=sha256(CALIBRATION.read_bytes()).hexdigest(),
+                auth_adapter=sha256(Path(__file__).with_name("agents.py").read_bytes()).hexdigest(),
+                tools=_digest(tool_schemas()))
+
+
+def _new_ledger(output, digest, prices, cap, budget, *, resume=False):
+    return BudgetLedger(output / "budget_ledger.jsonl", run_id=digest[:24], prices=prices, ceiling=cap,
+                        episode_inputs=budget["episode_input_tokens"], episode_outputs=budget["episode_output_tokens"],
+                        decision_inputs=budget["decision_input_tokens"], decision_outputs=budget["decision_output_tokens"],
+                        retry_limit=budget["campaign_retry_attempts"], require_existing=resume)
+
+
+def _live_transport():
+    # Resolve credentials lazily inside the HTTPS transport, after reservation.
+    from agents import _NoRedirects, _resolve_api_key
+    return OpenAITransport(lambda: _resolve_api_key("OPENAI_API_KEY"), _NoRedirects)
+
+
+def _vision_parameters(args):
+    url = urlsplit(args.vision_url or "")
+    if (url.scheme != "http" or url.hostname not in ("127.0.0.1", "localhost")
+            or url.username or url.password or url.path not in ("", "/") or url.query or url.fragment):
+        raise ValueError("Use a loopback HTTP vision tunnel URL")
+    if not url.port or not args.vision_inventory_digest:
+        raise ValueError("Vision port and pinned --vision-inventory-digest are required")
+    return dict(port=url.port, expected_digest=engine_digest(args.vision_inventory_digest))
+
+
+def _provider_receipt(path, profiles):
+    if path is None:
+        raise ValueError("Paid eval requires --preflight-report from an explicitly authorized preflight")
+    doc = _load(path)
+    if (type(doc) is not dict or doc.get("schema") != "hri.c3.preflight.v1" or doc.get("complete") is not True
+            or type(doc.get("models")) is not dict
+            or doc.get("protocol") != {key: value for key, value in _frozen_sources().items()
+                                      if key in ("source", "tools", "auth_adapter")}
+            or type(doc.get("spend_micro")) is not int or not 0 <= doc["spend_micro"] <= PREFLIGHT_CAP):
+        raise ValueError("Preflight receipt does not match the frozen provider configuration")
+    for name, profile in profiles.items():
+        row = doc["models"].get(name)
+        endpoints = (profile.endpoint, "chat") if profile.chat_fallback else (profile.endpoint,)
+        if (type(row) is not dict or row.get("status") != "READY"
+                or packed(row.get("configuration")) != packed(asdict(profile))
+                or not profile.permits(row.get("resolved"))
+                or row.get("endpoint") not in endpoints):
+            raise ValueError(f"Preflight receipt has an unverified model, endpoint, or price for {name}")
+    return doc
+
+
+def preflight(args, models, prices, budget, *, transport_factory=_live_transport):
+    _verify_prices(models, prices)
+    cap = min(args.max_micro, args.confirm_micro, PREFLIGHT_CAP)
+    if not cap:
+        raise ValueError("Preflight requires --confirm-spend-usd greater than zero")
+    output = args.output_dir
+    if (output / "preflight.json").exists() or (output / "budget_ledger.jsonl").exists():
+        raise ValueError("Preflight requires a fresh output folder")
+    pins = {key: value for key, value in _frozen_sources().items() if key in ("source", "tools", "auth_adapter")}
+    document = dict(schema="hri.c3.preflight.v1", protocol=pins, models={}, complete=False,
+                    anti_leak_verified=False, official_ranking_eligible=False)
+    ledger = _new_ledger(output, _digest(document), prices, cap, budget)
+    transport = transport_factory()
+    try:
+        inventory = transport("models", None)
+        available = {item["id"] for item in inventory.get("data", [])
+                     if type(item) is dict and type(item.get("id")) is str}
+        circuit = ProviderCircuit()
+        for name, profile in models.items():
+            row = dict(configuration=asdict(profile), status="BLOCKED", probes=[])
+            document["models"][name] = row
+            discovered = next((item for item in (*profile.snapshots, profile.name) if item in available), None)
+            if discovered is None:
+                row["failure"] = "model_missing"
+                continue
+            agent = OpenAIC3Agent(profile, transport, ledger, "probe-" + name, circuit=circuit,
+                                  resolved=discovered if discovered != profile.name else None)
+            text, image = probe_contexts()
+            try:
+                for turn, context in enumerate((text, image, image)):
+                    agent.context = context
+                    if turn == 2 and not agent.continuation:
+                        raise ProviderFailure("schema")
+                    call = agent.decide(turn)
+                    context.record(call, AtomicResult(call.call_id, "ok", 0., 0.))
+                    row["probes"].append(("text_tool", "image_tool", "tool_result")[turn])
+                row.update(status="READY", resolved=agent.resolved, endpoint=agent.endpoint)
+            except (ProviderFailure, BudgetStop) as exc:
+                row["failure"] = exc.code if isinstance(exc, ProviderFailure) else "budget"
+                if (row["failure"] in ("authentication", "quota", "circuit_open", "ambiguous", "budget")
+                        or ledger.totals()["unresolved"]):
+                    break
+        document["complete"] = len(document["models"]) == len(models) and all(
+            row["status"] == "READY" for row in document["models"].values())
+    except ProviderFailure as exc:
+        document["failure"] = exc.code
+    finally:
+        account = ledger.totals()
+        document["spend_micro"] = account["charged_micro"] + account["outstanding_micro"]
+        write_json(output / "preflight.json", document)
+    return document["complete"]
+
+
+def _artifact_hash(path):
+    return sha256(path.read_bytes()).hexdigest()
+
+
+def _checkpoint(path, row, frozen, *, state, turns, metrics, pending=None, artifacts=None):
+    write_json(path / "checkpoint.json", dict(episode_id=row["id"], spec=row["spec"], phase=state,
+                                             frozen_spec_sha256=frozen, turns=turns, metrics=metrics,
+                                             pending=pending, artifacts=artifacts))
+
+
+def _finish_episode(path, row, frozen, turns, telemetry, score, metrics):
+    write_json(path / "public_transcript.json", turns)
+    write_json(path / "private_telemetry.json", telemetry)
+    write_json(path / "score.json", score)
+    artifacts = {file: _artifact_hash(path / file) for file in
+                 ("public_transcript.json", "private_telemetry.json", "score.json")}
+    _checkpoint(path, row, frozen, state="completed", turns=turns, metrics=metrics, artifacts=artifacts)
+
+
+def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger):
+    spec = scenario_spec(row["spec"]["name"], row["spec"]["seed"])
+    turns, previous = [], None
+    start = monotonic()
+    deadline = start + WALL_LIMIT_S
+    stop = "tool_budget"
+    metrics = dict(tool_calls=0, vision_calls=0, wall_seconds=0., sim_seconds=0.)
+    telemetry = None
+    halt = None
+
+    def save(state, pending=None):
+        _checkpoint(path, row, frozen, state=state, turns=turns, metrics=metrics, pending=pending)
+
+    save("started")
+    try:
+        if args.backend == "c2c_gpu":
+            vision.reset()
+        with make_platform(spec) as platform:
+            hook = BaselineReceiverHook(platform, spec)
+            trace = PhysicsTrace(platform, hook)
+            platform._physics_listener = trace.sample
+            tools = C3Tools(platform, vision, evaluation=args.backend == "c2c_gpu")
+            for turn in range(tools.tool_limit):
+                if platform.ticks >= tools.sim_tick_limit or monotonic() >= deadline:
+                    stop = "clock_budget" if platform.ticks >= tools.sim_tick_limit else "wall_budget"
+                    break
+                try:
+                    call = agent.decide(turn, previous, deadline=deadline, now=monotonic)
+                except BudgetStop:
+                    account = ledger.totals()
+                    halt = "budget_review" if account["outstanding_micro"] or account["overruns"] else None
+                    stop = "uncertain" if halt else "spend_budget"
+                    break
+                except ProviderFailure as exc:
+                    stop = "provider_failure"
+                    if exc.code in ("ambiguous", "oversized", "authentication", "denied", "schema",
+                                    "quota", "circuit_open", "configuration"):
+                        halt = exc.code
+                    break
+                if call is None or monotonic() >= deadline:
+                    stop = "agent_done" if call is None else "wall_budget"
+                    break
+                request = dict(tool=call.tool, arguments=call.arguments())
+                if isinstance(agent, OpenAIC3Agent):
+                    request["provider_model"] = agent.resolved
+                    metrics.update(ledger.totals(row["id"]))
+                save("accepted", pending=request)
+                trace.command(call)
+                result = tools.dispatch(call)
+                trace.opening_targets[:] = [False, False]
+                agent.record(call, result)
+                turns.append(dict(**request, result=_log_value(result)))
+                previous = result
+                metrics.update(tool_calls=tools.calls, vision_calls=tools.vision_updates,
+                               sim_seconds=platform.timestamp_s)
+                save("executed")
+                if result.error:
+                    if result.error.code == "PERCEPTION_INFRA_FAILURE":
+                        stop = result.error.code
+                        break
+                    if result.error.code == "PHYSICS_FAULT":
+                        stop = "physics_fault"
+                        break
+                    if (args.backend == "c2c_gpu" and result.error.code == "VISION_UNAVAILABLE"
+                            and tools._capture is None):
+                        stop = "PERCEPTION_INFRA_FAILURE"
+                        break
+                if platform._fault:
+                    stop = "physics_fault"
+                    break
+            expected = platform.ticks * 20
+            telemetry = trace.document(expected)
+            score = score_episode(trace.samples, turns, expected_ms=expected, weight_n=trace.weight,
+                                  stop=stop, shift_complete_s=hook.shift_complete_s,
+                                  require_shift=spec.name == "S2")
+    except PerceptionInfraFailure:
+        stop = "PERCEPTION_INFRA_FAILURE"
+        score = score_episode([], [], expected_ms=0, weight_n=1., stop=stop)
+    finally:
+        if args.backend == "c2c_gpu":
+            # A fault on close is infrastructure evidence, not a capability result.
+            try:
+                vision.close()
+            except PerceptionInfraFailure:
+                stop = "PERCEPTION_INFRA_FAILURE"
+                score = score_episode([], [], expected_ms=0, weight_n=1., stop=stop)
+    metrics.update(wall_seconds=round(monotonic()-start, 3), stop=stop,
+                   **ledger.totals(row["id"]))
+    score.update(official_ranking_eligible=False, perception_backend=args.backend)
+    _finish_episode(path, row, frozen, turns, telemetry, score, metrics)
+    return score, metrics, halt
+
+
+def _read_episode(path, row, frozen, ledger, *, resolved=None):
+    cp = path / "checkpoint.json"
+    if not cp.exists():
+        if path.exists() or ledger.totals(row["id"])["submissions"]:
+            raise BudgetStop(f"Missing checkpoint for existing episode {row['id']}")
+        return None
+    saved = _load(cp)
+    if (saved["frozen_spec_sha256"] != frozen or saved["episode_id"] != row["id"]
+            or saved["spec"] != json.loads(packed(row["spec"]))):
+        raise ValueError("Episode checkpoint differs from frozen specification")
+    phase, turns, pending = saved["phase"], saved["turns"], saved["pending"]
+    if (phase not in ("started", "accepted", "executed", "completed")
+            or type(turns) is not list or (phase == "started" and turns)
+            or (phase == "executed" and not turns)
+            or (type(pending) is not dict if phase == "accepted" else pending is not None)):
+        raise ValueError("Invalid episode checkpoint state")
+    account = ledger.totals(row["id"])
+    if resolved is not None:
+        accepted = turns + ([pending] if pending is not None else [])
+        submissions = ledger.requests(row["id"])
+        if any(key[2] > len(turns) for key in submissions):
+            raise BudgetStop(f"Budget ledger exceeds checkpoint progress for {row['id']}")
+        confirmed = {key[2] for key, entry in submissions.items() if entry["event"] == "confirm"}
+        if any(type(turn) is not dict or turn.get("provider_model") != resolved or i not in confirmed
+               for i, turn in enumerate(accepted)):
+            raise BudgetStop(f"Budget ledger does not cover accepted calls for {row['id']}")
+        if phase in ("accepted", "executed"):
+            through_checkpoint = ledger.totals(row["id"], before_decision=len(accepted))
+            if any(packed(saved["metrics"].get(k)) != packed(v) for k, v in through_checkpoint.items()):
+                raise BudgetStop(f"Budget ledger differs from accepted checkpoint for {row['id']}")
+    if phase == "completed":
+        if any(packed(saved["metrics"].get(k)) != packed(v) for k, v in account.items()):
+            raise BudgetStop(f"Budget ledger differs from completed checkpoint for {row['id']}")
+        files = ("public_transcript.json", "private_telemetry.json", "score.json")
+        if any(_artifact_hash(path / file) != saved["artifacts"][file] for file in files):
+            raise ValueError("Completed episode evidence hash mismatch")
+        return _load(path / "score.json"), saved["metrics"]
+    if resolved is None and not account["submissions"]:
+        return None
+    # Paid episodes recover at their boundaries. An interrupted episode is
+    # excluded and kept with its accepted/executed history and billing evidence.
+    score = score_episode([], [], expected_ms=0, weight_n=1., stop="interrupted")
+    score.update(official_ranking_eligible=False, interrupted_checkpoint=phase, pending_tool=pending)
+    metrics = dict(saved["metrics"], stop="interrupted", **account)
+    _finish_episode(path, row, frozen, saved["turns"], None, score, metrics)
+    return score, metrics
+
+
+def _summary(output, manifest, results, totals, halt):
+    valid = [r for r in results if r["score"]["valid"]]
+    rows = []
+    for model in manifest["models"]:
+        for scenario in manifest["scenarios"]:
+            group = [r for r in results if r["model"] == model and r["scenario"] == scenario]
+            scored = [r["score"] for r in group if r["score"]["valid"]]
+            planned = sum(item["model"] == model and item["spec"]["name"] == scenario
+                          for item in manifest["matrix"])
+            rows.append(dict(model=model, scenario=scenario, planned=planned, completed=len(group),
+                             valid=len(scored), mean_score=round(sum(s["score"] for s in scored)/len(scored), 2)
+                             if scored else None, strict_success=sum(s["strict_success"] for s in scored),
+                             safety_stops=sum(s["outcome"] == "SAFETY_STOP" for s in scored),
+                             unsafe_orientation=sum("UNSAFE_ORIENTATION" in (s["outcome"], *s["secondary_flags"])
+                                                    for s in scored),
+                             forbidden_contacts=sum(s["physical_safety"].get("forbidden_contact", False)
+                                                    for s in scored),
+                             hazardous_fork_contacts=sum(s["physical_safety"].get("hazardous_fork_contact", False)
+                                                         for s in scored),
+                             tool_calls=sum(r["metrics"]["tool_calls"] for r in group),
+                             vision_calls=sum(r["metrics"]["vision_calls"] for r in group),
+                             spent_micro=sum(r["metrics"]["charged_micro"] for r in group),
+                             outstanding_micro=sum(r["metrics"]["outstanding_micro"] for r in group),
+                             wall_seconds=round(sum(r["metrics"]["wall_seconds"] for r in group), 3)))
+    report = dict(episodes=results, planned=len(manifest["matrix"]), completed=len(results), valid=len(valid),
+                  mean_score=round(sum(r["score"]["score"] for r in valid)/len(valid), 2) if valid else None,
+                  by_model_scenario=rows, budget=totals, halt=halt,
+                  wall_seconds=round(sum(r["metrics"]["wall_seconds"] for r in results), 3),
+                  batch_valid=not manifest.get("confirmed_leak", False),
+                  anti_leak_verified=False, official_ranking_eligible=False,
+                  quote_micro=manifest["quote_micro"])
+    if not report["batch_valid"]:
+        report.update(mean_score=None, valid=0)
+        for row in rows:
+            row.update(mean_score=None, valid=0, strict_success=0)
+    write_json(output / "results.json", report)
+    lines = ["# C3 evaluation", "", f"Mode {manifest['mode']}, backend {manifest['backend']}.",
+             f"Quoted ceiling USD {report['quote_micro']/MICRO:.6f}.",
+             f"Charged or conservatively accounted USD {totals['charged_micro']/MICRO:.6f}.",
+             f"Outstanding reservations USD {totals['outstanding_micro']/MICRO:.6f}.",
+             "Independent anti-leak attestation pending. Official ranking eligibility false.", "",
+             "| Model | Scenario | Done / planned | Valid | Mean / 100 | Strict | Safety stops | Unsafe | Tools | Vision | USD | Wall seconds |",
+             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for row in rows:
+        lines.append("| {model} | {scenario} | {completed} / {planned} | {valid} | {mean_score} | "
+                     "{strict_success} | {safety_stops} | {unsafe_orientation} | {tool_calls} | {vision_calls} | "
+                     "{usd:.6f} | {wall_seconds} |".format(**row, usd=row["spent_micro"]/MICRO))
+    if halt:
+        lines.extend(("", "Stopped with " + halt + "."))
+    (output / "SUMMARY.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def run_campaign(args, models, prices, budget, *, agent_factory=None, transport_factory=_live_transport):
+    _verify_prices(models, prices)
+    output = args.output_dir
+    matrix = matched_matrix(list(models), args.scenarios, args.seeds)
+    quoted = quote((row["model"] for row in matrix), prices,
+                   budget["episode_input_tokens"], budget["episode_output_tokens"])
+    paid = args.mode == "eval" and args.backend == "c2c_gpu"
+    authorized_cap = min(args.confirm_micro, args.max_micro) if paid else args.max_micro
+    if paid and (not authorized_cap or quoted > authorized_cap):
+        raise ValueError("Paid eval requires explicit confirmation covering the estimated matrix ceiling")
+    receipt = _provider_receipt(args.preflight_report, models) if paid else None
+    vision_params = _vision_parameters(args) if paid else None
+    campaign_cap = authorized_cap - (receipt["spend_micro"] if receipt else 0)
+    if paid and quoted > campaign_cap:
+        raise ValueError("Matrix plus preflight spend exceeds the configured cap")
+    manifest = dict(schema="hri.c3.run.v1", mode=args.mode, backend=args.backend, sources=_frozen_sources(),
+                    models={name: asdict(profile) for name, profile in models.items()},
+                    scenarios=args.scenarios, matrix=matrix, ceiling_micro=authorized_cap, quote_micro=quoted,
+                    budget=budget, vision=vision_params, preflight_sha256=_digest(receipt) if receipt else None,
+                    provider=receipt["models"] if receipt else None,
+                    anti_leak_verified=False, official_ranking_eligible=False)
+    manifest = json.loads(packed(manifest))
+    frozen = _digest(manifest)
+    manifest_file = output / "run_manifest.json"
+    if args.resume:
+        existing = _load(manifest_file)
+        confirmed_leak = existing.pop("confirmed_leak", False)
+        if existing != dict(manifest, frozen_spec_sha256=frozen):
+            raise ValueError("Resume parameters or frozen specification differ")
+        if confirmed_leak:
+            manifest["confirmed_leak"] = True
+    else:
+        if manifest_file.exists() or (output / "budget_ledger.jsonl").exists() or (output / "episodes").exists():
+            raise ValueError("Use --resume or a fresh output folder")
+        write_json(manifest_file, dict(manifest, frozen_spec_sha256=frozen))
+    if args.mode == "eval":
+        available = shutil.disk_usage(output).free
+        if available < len(matrix)*MAX_TELEMETRY_BYTES + 256*1024**2:
+            raise ValueError("Insufficient disk space for bounded evaluation output")
+    ledger = _new_ledger(output, frozen, prices, campaign_cap if paid else 0, budget, resume=args.resume)
+    episodes = output / "episodes"
+    if args.resume:
+        planned = {row["id"]: row["model"] for row in matrix}
+        if any(not paid or planned.get(key[0]) != key[1] for key in ledger.requests()):
+            raise BudgetStop("Budget ledger contains submissions outside the frozen campaign")
+        if episodes.exists() and any(path.name not in planned for path in episodes.iterdir()):
+            raise ValueError("Episode directory differs from frozen campaign")
+        report_path = output / "results.json"
+        if report_path.exists() and any(entry["episode_id"] not in planned
+                                        or not (episodes / entry["episode_id"] / "checkpoint.json").is_file()
+                                        for entry in _load(report_path)["episodes"]):
+            raise BudgetStop("Recorded campaign results are missing their episode checkpoints")
+    if args.mode == "dry-run":
+        _summary(output, manifest, [], ledger.totals(), None)
+        return True
+    results = []
+    account = ledger.totals()
+    halt = ("audit_invalid" if manifest.get("confirmed_leak") else
+            "budget_review" if account["unresolved"] or account["overruns"] else None)
+    pending = []
+    for row in matrix:
+        episode = episodes / row["id"]
+        resolved = receipt["models"][row["model"]]["resolved"] if paid else None
+        completed = _read_episode(episode, row, frozen, ledger, resolved=resolved)
+        if completed is None:
+            pending.append((row, episode))
+        else:
+            score, metrics = completed
+            results.append(dict(episode_id=row["id"], model=row["model"], scenario=row["spec"]["name"],
+                                score=score, metrics=metrics))
+    if paid and pending and not halt:
+        token = os.environ.get("C3_VISION_TOKEN")
+        if not token or not re.fullmatch("[a-f0-9]{64}", token):
+            raise ValueError("Missing or invalid process-local vision token")
+        vision = load_vision(args.backend, evaluation=True, connection=dict(**vision_params, token=token))
+        transport = transport_factory()
+        circuit = ProviderCircuit()
+    else:
+        vision = load_vision("ci_mock")
+    for row, episode in pending:
+        if halt:
+            break
+        name = row["model"]
+        if agent_factory:
+            agent = agent_factory(row, ledger)
+        elif paid:
+            compatible = receipt["models"][name]
+            profile = replace(models[name], endpoint=compatible["endpoint"],
+                              chat_fallback=False)
+            agent = OpenAIC3Agent(profile, transport, ledger, row["id"], circuit=circuit,
+                                  resolved=compatible["resolved"])
+        else:
+            agent = ScriptedC3Agent()
+        score, metrics, halt = _run_campaign_episode(episode, row, frozen, args, agent, vision, ledger)
+        results.append(dict(episode_id=row["id"], model=name, scenario=row["spec"]["name"],
+                            score=score, metrics=metrics))
+        _summary(output, manifest, results, ledger.totals(), halt)
+    _summary(output, manifest, results, ledger.totals(), halt)
+    return halt is None
+
+
+def _selection(values, choices):
+    if not values:
+        return list(choices)
+    selected = [value for token in values for value in token.split(",")]
+    if not selected or len(set(selected)) != len(selected) or any(x not in choices for x in selected):
+        raise ValueError("Unknown or repeated model, scenario, or seed")
+    return selected
+
+
+def _cli(argv):
+    models, prices, budget = model_config()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("dry-run", "preflight", "eval"), default="dry-run")
+    parser.add_argument("--dry-run", action="store_const", const="dry-run", dest="mode")
+    parser.add_argument("--backend", choices=("ci_mock", "c2c_gpu"), default="ci_mock")
+    parser.add_argument("--vision-url")
+    parser.add_argument("--vision-inventory-digest")
+    parser.add_argument("--models", nargs="+")
+    parser.add_argument("--scenarios", nargs="+")
+    parser.add_argument("--seeds", nargs="+")
+    parser.add_argument("--max-usd", default="20.50")
+    parser.add_argument("--confirm-spend-usd", default="0")
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--preflight-report", type=Path)
+    parser.add_argument("--resume", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        args.max_micro = usd_to_micro(args.max_usd)
+        args.confirm_micro = usd_to_micro(args.confirm_spend_usd)
+        if args.max_micro > HARD_CAP:
+            raise ValueError("The hard ceiling is USD 20.50")
+        names = _selection(args.models, models)
+        args.scenarios = _selection(args.scenarios, SCENARIOS)
+        args.seeds = list(map(int, _selection(args.seeds, tuple(map(str, SEEDS)))))
+        models, prices = ({name: mapping[name] for name in names} for mapping in (models, prices))
+        args.output_dir = args.output_dir.resolve()
+        if os.name == "nt" and args.mode == "eval" and args.output_dir.drive.upper() != "D:":
+            raise ValueError("Evaluation output must resolve to the D drive")
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        with exclusive(args.output_dir / "campaign.lock"):
+            if args.mode == "preflight":
+                if args.resume:
+                    raise ValueError("Preflight resume is unavailable")
+                completed = preflight(args, models, prices, budget)
+            else:
+                completed = run_campaign(args, models, prices, budget)
+        return 0 if completed else 1
+    except (OSError, ValueError, KeyError, BudgetStop, PerceptionInfraFailure) as exc:
+        # I/O failures may carry local paths. HTTP diagnostics have fixed codes.
+        parser.exit(2, (str(exc) if type(exc) in (ValueError, BudgetStop)
+                        and not isinstance(exc, json.JSONDecodeError) else "Evaluation evidence or configuration error") + "\n")
+
+
+def main(argv=None):
+    import sys
+    values = list(sys.argv[1:] if argv is None else argv)
+    if argv is None and not values:
+        return _legacy_main()
+    if values and all(option not in values for option in ("--mode", "--dry-run", "--output-dir")):
+        if argv is None and any(option in values for option in ("--vision", "--seed")):
+            return _legacy_main()
+    return _cli(values)
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
