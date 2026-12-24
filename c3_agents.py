@@ -20,6 +20,7 @@ from c3_budget import Price
 from c3_contracts import (AtomicCall, AtomicResult, BaseMotionResult, HandResult, HumanHandResult,
                           MotionResult, ObjectResult, RGBDResult, RobotStateResult, WaitResult, tool_schemas)
 from hardware_contracts import HEIGHT, WIDTH
+from perception_assets import PROMPTS
 
 TASK_INSTRUCTION = ("Pick up the object and hand it safely to the receiving person. Offer the appropriate "
         "graspable part, keep hazardous parts away from the person, release only after the "
@@ -31,10 +32,13 @@ CONTROL = ("Use one atomic tool per decision. Positions are metres and rotations
 RECOVER = "The previous response did not contain one valid atomic tool call. Return exactly one valid tool call."
 DESCRIPTIONS = (
     "Capture head stereo and aligned depth when available.",
-    "Request a visual or supported in-hand pose estimate for a registered object.",
+    "Request a visual or supported in-hand pose estimate for a registered object. "
+    "Use the exact prompt for the selected asset, including punctuation. "
+    + ", ".join(f'{asset} = "{prompt}"' for asset, prompt in PROMPTS.items()),
     "Request a visual estimate of the receiving hand and its visible landmarks.",
     "Read robot encoders, palm and wrist poses, and delayed fingertip pad wrenches.",
-    "Move the selected palm to a Cartesian pose in base_link or relative to the palm.",
+    "Move the selected palm to a Cartesian pose in base_link or relative to the palm. "
+    "Use pose_6d=[x,y,z,qw,qx,qy,qz] with a unit quaternion (norm within 0.001 of 1).",
     "Command a hand preset or 22 W01 joint targets in radians.",
     "Wait for a delayed fingertip event or the requested simulation duration.",
     "Request base translation and yaw. The fixed base reports unsupported.",
@@ -208,10 +212,14 @@ class ProviderFailure(RuntimeError):
     CODES = {"authentication", "denied", "schema", "quota", "unavailable", "pre_submit", "rate_limit",
              "endpoint_unsupported",
              "ambiguous", "oversized", "malformed", "circuit_open", "deadline", "configuration"}
+    PARSE_REASONS = {"response_status", "output_shape", "call_count", "call_id", "argument_json",
+                     "argument_schema", "quaternion_norm", "prompt_asset_mismatch"}
 
-    def __init__(self, code, retry_after=None):
+    def __init__(self, code, retry_after=None, *, reason=None, tool_name=None):
         self.code = code if code in self.CODES else "ambiguous"
         self.retry_after = retry_after
+        self.reason = reason if type(reason) is str and reason in self.PARSE_REASONS else self.code
+        self.tool_name = tool_name if type(tool_name) is str and tool_name in RESULT_TYPES else None
         super().__init__(self.code)
 
 
@@ -310,43 +318,72 @@ def _usage(reply, endpoint):
 
 
 def parse_single(reply, endpoint, identifier):
+    if type(reply) is not dict:
+        raise ProviderFailure("malformed", reason="output_shape")
     try:
         if endpoint == "responses":
             if reply.get("status") != "completed":
-                raise ValueError
-            output = reply["output"]
-            if any(item["type"] not in ("function_call", "reasoning", "message") for item in output):
-                raise ValueError
-            item, = [item for item in output if item["type"] == "function_call"]
-            function, item_id = item, item["call_id"]
+                raise ProviderFailure("malformed", reason="response_status")
+            output = reply.get("output")
+            if type(output) is not list or any(type(item) is not dict or item.get("type") not in
+                                              ("function_call", "reasoning", "message") for item in output):
+                raise ProviderFailure("malformed", reason="output_shape")
+            calls = [item for item in output if item["type"] == "function_call"]
             # Pass only opaque, bounded reasoning tied to this call. On large
             # opaque responses the next request restarts from public context.
             reasoning = [x for x in output if x["type"] == "reasoning"]
             replayable = all(type(x.get("encrypted_content")) is str and
-                             re.fullmatch(r"[A-Za-z0-9_-]{1,128}", x.get("id", "")) for x in reasoning)
+                             type(x.get("id")) is str and
+                             re.fullmatch(r"[A-Za-z0-9_-]{1,128}", x["id"]) for x in reasoning)
             items = [dict(type="reasoning", id=x["id"], encrypted_content=x["encrypted_content"], summary=[])
                      for x in reasoning] if replayable else []
-            items.append(dict(type="function_call", call_id=item_id, name=item["name"],
-                              arguments=item["arguments"]))
         else:
             replayable = True
-            choice, = reply["choices"]
+            choices = reply["choices"]
+            if type(choices) is not list:
+                raise ProviderFailure("malformed", reason="output_shape")
+            if len(choices) != 1:
+                raise ProviderFailure("malformed", reason="call_count")
+            choice, = choices
             if choice.get("finish_reason") != "tool_calls":
-                raise ValueError
-            item, = choice["message"]["tool_calls"]
+                raise ProviderFailure("malformed", reason="response_status")
+            calls = choice["message"]["tool_calls"]
+        if type(calls) is not list:
+            raise ProviderFailure("malformed", reason="output_shape")
+        if len(calls) != 1:
+            raise ProviderFailure("malformed", reason="call_count")
+        item, = calls
+        if endpoint == "responses":
+            function, item_id = item, item.get("call_id")
+        else:
             if item["type"] != "function":
-                raise ValueError
-            function, item_id = item["function"], item["id"]
-            items = [dict(type="function", id=item_id, function=dict(name=function["name"],
-                                                                    arguments=function["arguments"]))]
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", item_id):
-            raise ValueError
-        call = AtomicCall(identifier, function["name"], function["arguments"])
+                raise ProviderFailure("malformed", reason="output_shape")
+            function, item_id = item["function"], item.get("id")
+        tool_name = function.get("name")
+    except (TypeError, KeyError, AttributeError):
+        raise ProviderFailure("malformed", reason="output_shape") from None
+
+    if type(item_id) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", item_id):
+        raise ProviderFailure("malformed", reason="call_id", tool_name=tool_name)
+    call = AtomicCall(identifier, tool_name, function.get("arguments"))
+    try:
         call.arguments()
-        continuation = (endpoint, identifier, items, item_id) if replayable and len(packed(items)) <= 6000 else None
-        return call, continuation
-    except (ValueError, TypeError, KeyError, OverflowError, RecursionError, AttributeError):
-        raise ProviderFailure("malformed") from None
+    except (json.JSONDecodeError, UnicodeError, RecursionError):
+        raise ProviderFailure("malformed", reason="argument_json", tool_name=tool_name) from None
+    except ValueError as exc:
+        # Map fixed contract errors to codes without copying exception text to receipts.
+        reason = {("Invalid quaternion norm",): "quaternion_norm",
+                  ("Unregistered prompt/asset pair",): "prompt_asset_mismatch",
+                  ("Duplicate key",): "argument_json",
+                  ("Nonfinite JSON number",): "argument_json",
+                  ("Arguments nested too deeply",): "argument_json"}.get(exc.args, "argument_schema")
+        raise ProviderFailure("malformed", reason=reason, tool_name=tool_name) from None
+    if endpoint == "responses":
+        items.append(dict(type="function_call", call_id=item_id, name=call.tool, arguments=call.arguments_json))
+    else:
+        items = [dict(type="function", id=item_id, function=dict(name=call.tool, arguments=call.arguments_json))]
+    continuation = (endpoint, identifier, items, item_id) if replayable and len(packed(items)) <= 6000 else None
+    return call, continuation
 
 
 class ProviderCircuit:
@@ -375,7 +412,7 @@ class OpenAIC3Agent:
     def record(self, call, result):
         self.context.record(call, result)
 
-    def decide(self, turn, previous=None, *, deadline=None, now=None):
+    def decide(self, turn, previous=None, *, deadline=None, now=None, diagnostics=None):
         recovery = False
         self.circuit.check()
         for attempt in range(1, 4):
@@ -397,6 +434,8 @@ class OpenAIC3Agent:
             except Exception:
                 failure = ProviderFailure("ambiguous")
             if failure:
+                if diagnostics is not None:
+                    diagnostics.append(dict(attempt=attempt, stage="transport", reason=failure.code))
                 self.circuit.failures += 1
                 unbilled = failure.code in {"authentication", "denied", "schema", "quota", "pre_submit",
                                             "rate_limit", "configuration", "endpoint_unsupported"}
@@ -419,16 +458,25 @@ class OpenAIC3Agent:
             response_digest = sha256(packed(reply).encode()).hexdigest()
             if (not self.profile.permits(reported) or reply.get("service_tier", "default") != "default"
                     or (self.resolved is not None and reported != self.resolved)):
+                if diagnostics is not None:
+                    diagnostics.append(dict(attempt=attempt, stage="accounting", reason="model_or_tier_mismatch"))
                 # The response tariff is unverified. Keep the reservation outstanding.
                 self.ledger.reconcile(key, response_digest=response_digest)
                 raise ProviderFailure("schema")
             if self.ledger.reconcile(key, usage=_usage(reply, self.endpoint),
                                      response_digest=response_digest) == "uncertain":
+                if diagnostics is not None:
+                    diagnostics.append(dict(attempt=attempt, stage="accounting", reason="usage_unverified"))
                 raise ProviderFailure("ambiguous")
             self.resolved = reported
             try:
                 call, self.continuation = parse_single(reply, self.endpoint, str(turn+1))
-            except ProviderFailure:
+            except ProviderFailure as exc:
+                if diagnostics is not None:
+                    diagnostic = dict(attempt=attempt, stage="parse", reason=exc.reason)
+                    if exc.tool_name is not None:
+                        diagnostic["tool_name"] = exc.tool_name
+                    diagnostics.append(diagnostic)
                 self.circuit.failures += 1
                 if self.recovery_used or attempt == 3:
                     raise

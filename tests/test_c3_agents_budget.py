@@ -19,6 +19,7 @@ from c3_evaluate import write_json
 from c3_mujoco import C3MuJoCo
 from c3_runner import _checkpoint, main, model_config, preflight, run_campaign
 from c3_tools import C3Tools, CIMockVision
+from perception_assets import PROMPTS
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -55,12 +56,19 @@ class AgentBudgetTests(unittest.TestCase):
         for tool in bodies[0]["tools"]:
             self.assertTrue(tool["strict"])
             self.assertEqual(tool["parameters"], tool_schemas()[tool["name"]])
+        descriptions = {tool["name"]: tool["description"] for tool in bodies[0]["tools"]}
+        for asset, prompt in PROMPTS.items():
+            self.assertIn(f'{asset} = "{prompt}"', descriptions["locate_object"])
+        self.assertIn("[x,y,z,qw,qx,qy,qz]", descriptions["move_ee"])
+        self.assertIn("unit quaternion", descriptions["move_ee"])
         self.assertFalse(bodies[0]["store"])
         self.assertFalse(bodies[0]["parallel_tool_calls"])
         chat = request_payload(replace(profiles[0], endpoint="chat"), ctx)
         self.assertIn("max_completion_tokens", chat)
         self.assertNotIn("reasoning_effort", chat)
         self.assertEqual(len(chat["tools"]), 8)
+        self.assertEqual([tool["function"] for tool in chat["tools"]],
+                         [{k: v for k, v in tool.items() if k != "type"} for tool in bodies[0]["tools"]])
         with self.assertRaises(ValueError):
             ModelProfile("test", "low", "chat")
 
@@ -90,6 +98,46 @@ class AgentBudgetTests(unittest.TestCase):
         body = request_payload(self.models["gpt-4o"], ctx, continuation=continuation, endpoint="chat")
         self.assertEqual(body["messages"][-1]["tool_call_id"], "call_chat")
         self.assertEqual(body["messages"][-1]["role"], "tool")
+
+    def test_unusable_reasoning_does_not_reject_valid_call(self):
+        for reasoning in ({"id": None, "encrypted_content": "opaque"},
+                          {"id": 42, "encrypted_content": "opaque"},
+                          {"id": "bad id", "encrypted_content": "opaque"},
+                          {"encrypted_content": "opaque"}, {"id": "rs_test"},
+                          {"id": "rs_test", "encrypted_content": "X" * 6000}):
+            with self.subTest(reasoning=list(reasoning)):
+                args = {"asset": "cup_v1", "prompt": "a cup."}
+                reply = response("gpt-6.1-terra", tool="locate_object", arguments=packed(args))
+                reply["output"][0:0] = [dict(type="reasoning", **reasoning), dict(type="message")]
+                call, continuation = parse_single(reply, "responses", "1")
+                self.assertEqual(call.arguments(), args)
+                self.assertIsNone(continuation)
+
+    def test_parse_rejection_reasons_keep_closed_contracts(self):
+        invalid_id = response()
+        invalid_id["output"][0]["call_id"] = None
+        cases = (
+            (response() | {"status": "incomplete"}, "response_status"),
+            (response() | {"output": [{"type": "unknown"}]}, "output_shape"),
+            (response(count=0), "call_count"),
+            (response(count=2), "call_count"),
+            (invalid_id, "call_id"),
+            (response(arguments='{'), "argument_json"),
+            (response(arguments='{"x":NaN}'), "argument_json"),
+            (response(arguments='{"x":1,"x":2}'), "argument_json"),
+            (response(tool="set_hand", arguments='{"arm":"left","command":null}'), "argument_schema"),
+            (response(tool="move_ee", arguments='{"arm":"left","frame":"ee","pose_6d":[0,0,0,0,0,0,0]}'),
+             "quaternion_norm"),
+            (response(tool="locate_object", arguments='{"asset":"fork_v1","prompt":"a fork"}'),
+             "prompt_asset_mismatch"),
+            (response(tool="locate_object", arguments='{"asset":"cup_v1","prompt":"a fork."}'),
+             "prompt_asset_mismatch"),
+        )
+        for reply, reason in cases:
+            with self.subTest(reason=reason):
+                with self.assertRaisesRegex(ProviderFailure, "^malformed$") as caught:
+                    parse_single(reply, "responses", "1")
+                self.assertEqual(caught.exception.reason, reason)
 
     def test_malformed_recovery_once_and_charged(self):
         ledger = self.ledger()
@@ -417,6 +465,80 @@ class AgentBudgetTests(unittest.TestCase):
         image = wire.requests[2][1]["input"][0]["content"][1]["image_url"]
         self.assertTrue(image.startswith("data:image/png;base64,"))
         self.assertGreater(input_bound(wire.requests[2][1], image), 2048)
+
+    def test_offline_preflight_multi_argument_native_calls_all_tiers(self):
+        pose = dict(arm="right", frame="ee", pose_6d=[0, 0, 0, 1, 0, 0, 0])
+        followups = (("locate_object", dict(asset="cup_v1", prompt="a cup.")),
+                     ("set_hand", dict(arm="right", command="open")),
+                     ("set_hand", dict(arm="left", command=[0.] * 22)), ("move_ee", pose))
+        replies = [dict(data=[dict(id=name) for name in self.models])]
+        for name, (tool, args) in zip(self.models, followups, strict=True):
+            image = response(name, tool="locate_object", arguments='{"asset":"fork_v1", "prompt":"a fork."}')
+            if self.models[name].reasoning:
+                image["output"].insert(0, dict(type="reasoning", id="rs_live", encrypted_content="opaque"))
+            image["output"].insert(0, dict(type="message"))
+            replies.extend((response(name), image, response(name, tool=tool, arguments=packed(args))))
+        wire = MockProviderTransport(replies)
+        args = SimpleNamespace(max_micro=HARD_CAP, confirm_micro=400_000, output_dir=self.root)
+        self.assertTrue(preflight(args, self.models, self.prices, self.budget, transport_factory=lambda: wire))
+        self.assertEqual(len(wire.requests), 13)
+        receipt = json.loads((self.root / "preflight.json").read_text())
+        self.assertFalse(receipt["anti_leak_verified"])
+        self.assertFalse(receipt["official_ranking_eligible"])
+        for index, name in enumerate(self.models):
+            with self.subTest(model=name):
+                row = receipt["models"][name]
+                self.assertEqual(row["probes"], ["text_tool", "image_tool", "tool_result"])
+                self.assertEqual(row["probe_diagnostics"], {probe: [] for probe in row["probes"]})
+                followup = wire.requests[3 + 3 * index][1]["input"]
+                self.assertEqual(followup[-2]["type"], "function_call")
+                self.assertEqual(json.loads(followup[-2]["arguments"]), dict(asset="fork_v1", prompt="a fork."))
+                self.assertEqual(followup[-1]["type"], "function_call_output")
+                self.assertEqual(followup[-1]["call_id"], followup[-2]["call_id"])
+                if self.models[name].reasoning:
+                    self.assertEqual(followup[-3]["id"], "rs_live")
+
+    def test_offline_preflight_records_recovered_and_terminal_rejections(self):
+        name = "gpt-4o"
+        canary = "offline-fake-secret-in-rejected-reply"
+        bad_prompt = response(tool="locate_object", arguments=packed(dict(asset="fork_v1", prompt=canary)))
+        bad_call = response(tool=canary, arguments=canary)
+        wire = MockProviderTransport([dict(data=[dict(id=name)]), response(), bad_prompt, response(), bad_call])
+        args = SimpleNamespace(max_micro=HARD_CAP, confirm_micro=400_000, output_dir=self.root)
+        self.assertFalse(preflight(args, {name: self.models[name]}, {name: self.prices[name]}, self.budget,
+                                   transport_factory=lambda: wire))
+        raw_receipt = (self.root / "preflight.json").read_text()
+        raw_ledger = (self.root / "budget_ledger.jsonl").read_text()
+        self.assertNotIn(canary, raw_receipt + raw_ledger)
+        receipt = json.loads(raw_receipt)
+        row = receipt["models"][name]
+        self.assertEqual(row["failure"], "malformed")
+        self.assertEqual(row["status"], "BLOCKED")
+        self.assertEqual(row["probes"], ["text_tool", "image_tool"])
+        self.assertEqual(row["probe_diagnostics"], {
+            "text_tool": [],
+            "image_tool": [dict(attempt=1, stage="parse", reason="prompt_asset_mismatch", tool_name="locate_object")],
+            "tool_result": [dict(attempt=1, stage="parse", reason="argument_schema")],
+        })
+        self.assertEqual(len(wire.requests), 5)
+        self.assertEqual(receipt["spend_micro"], 1800)
+        confirmed = [event for event in map(json.loads, raw_ledger.splitlines()) if event["event"] == "confirm"]
+        self.assertEqual([event["cost_micro"] for event in confirmed], [450] * 4)
+
+    def test_offline_preflight_reports_missing_native_continuation(self):
+        name = "gpt-6.1-terra"
+        image = response(name)
+        image["output"].insert(0, dict(type="reasoning", id=None, encrypted_content="opaque"))
+        wire = MockProviderTransport([dict(data=[dict(id=name)]), response(name), image])
+        args = SimpleNamespace(max_micro=HARD_CAP, confirm_micro=400_000, output_dir=self.root)
+        self.assertFalse(preflight(args, {name: self.models[name]}, {name: self.prices[name]}, self.budget,
+                                   transport_factory=lambda: wire))
+        row = json.loads((self.root / "preflight.json").read_text())["models"][name]
+        self.assertEqual(row["probes"], ["text_tool", "image_tool"])
+        self.assertEqual(row["failure"], "schema")
+        self.assertEqual(row["probe_diagnostics"]["tool_result"],
+                         [dict(stage="continuation", reason="missing_native_continuation")])
+        self.assertEqual(len(wire.requests), 3)
 
     def test_paid_eval_rejects_tampered_receipt_before_reservation(self):
         terra, astra = "gpt-6.1-terra", "gpt-6.3-astra"

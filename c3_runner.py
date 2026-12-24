@@ -242,7 +242,7 @@ def preflight(args, models, prices, budget, *, transport_factory=_live_transport
                      if type(item) is dict and type(item.get("id")) is str}
         circuit = ProviderCircuit()
         for name, profile in models.items():
-            row = dict(configuration=asdict(profile), status="BLOCKED", probes=[])
+            row = dict(configuration=asdict(profile), status="BLOCKED", probes=[], probe_diagnostics={})
             document["models"][name] = row
             discovered = next((item for item in (*profile.snapshots, profile.name) if item in available), None)
             if discovered is None:
@@ -252,16 +252,21 @@ def preflight(args, models, prices, budget, *, transport_factory=_live_transport
                                   resolved=discovered if discovered != profile.name else None)
             text, image = probe_contexts()
             try:
-                for turn, context in enumerate((text, image, image)):
+                for turn, (probe, context) in enumerate((("text_tool", text), ("image_tool", image),
+                                                         ("tool_result", image))):
+                    diagnostics = row["probe_diagnostics"][probe] = []
                     agent.context = context
                     if turn == 2 and not agent.continuation:
+                        diagnostics.append(dict(stage="continuation", reason="missing_native_continuation"))
                         raise ProviderFailure("schema")
-                    call = agent.decide(turn)
+                    call = agent.decide(turn, diagnostics=diagnostics)
                     context.record(call, AtomicResult(call.call_id, "ok", 0., 0.))
-                    row["probes"].append(("text_tool", "image_tool", "tool_result")[turn])
+                    row["probes"].append(probe)
                 row.update(status="READY", resolved=agent.resolved, endpoint=agent.endpoint)
             except (ProviderFailure, BudgetStop) as exc:
                 row["failure"] = exc.code if isinstance(exc, ProviderFailure) else "budget"
+                if row["failure"] in ("circuit_open", "deadline", "budget"):
+                    diagnostics.append(dict(stage="probe", reason=row["failure"]))
                 if (row["failure"] in ("authentication", "quota", "circuit_open", "ambiguous", "budget")
                         or ledger.totals()["unresolved"]):
                     break
