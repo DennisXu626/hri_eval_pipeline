@@ -69,7 +69,7 @@ print(json.dumps([p.as_posix() for p in (v.SCENE,v.DESTINATION,v.ARCHIVE,v.PUBLI
             self.assertEqual(source.read_text(), data)
 
     def test_runner_boundaries(self):
-        for file in (SCRIPT, SCRIPT.with_name("rebase_scene_xml.py")):
+        for file in (SCRIPT, SCRIPT.with_name("serve.sh"), SCRIPT.with_name("rebase_scene_xml.py")):
             self.assertNotIn(b"\r", file.read_bytes())
         text = SCRIPT.read_text()
         server = text.split("exec env -i", 1)[1].split("server=$!", 1)[0]
@@ -117,7 +117,9 @@ print(json.dumps([p.as_posix() for p in (v.SCENE,v.DESTINATION,v.ARCHIVE,v.PUBLI
                  'for item in "$@" public', 'bind_ro "$worker/$item" "$root$worker/$item"',
                  'mount --bind "$t" "$root$t"', 'mount --bind "$t" "$root/tmp"',
                  'exec /usr/sbin/chroot "$root" /usr/bin/setpriv --no-new-privs --bounding-set=-all',
-                 'cd "$1"', 'ops/c2/verify_remote_env.py --gpu-smoke', 'c3_vision_server.py')
+                 'cd "$1"', 'realpath -e -- "${2%/bin/python}"', 'export LD_LIBRARY_PATH=',
+                 'timeout --foreground -k 2 30', 'ctypes.CDLL("libtorch_cpu.so")',
+                 'ops/c2/verify_remote_env.py --gpu-smoke', 'c3_vision_server.py')
         positions = [namespace.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
         self.assertNotIn('$client', namespace.split('bind_ro()')[1])
@@ -128,13 +130,61 @@ print(json.dumps([p.as_posix() for p in (v.SCENE,v.DESTINATION,v.ARCHIVE,v.PUBLI
         hashes = {f: sha256((ROOT/f).read_bytes()).hexdigest() for f in files}
         self.assertEqual(len(files), 8)
         self.assertEqual(sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest(),
-                         'd82cab2f6a7b7338f0902133fae6e9c9cd7b7042e69adf2679d3a01818fd1e96')
+                         'bbd86f2d935b984f4e0f4319fa74c747809d65bb7007d5b5e16b1edabe8410fa')
         self.assertEqual(engine_digest('31eef55e479bee8b5735be8eb67fd9b8a608bfb8319547eaef96b5d6d35b6613'),
-                         '25f675483680d71e03cd77b23f79325e649c951d3e2de7f02ae4fb8d2e7fc616')
+                         '864143b27708be71120ea2998166ea776f4453d9101626b34e51660fcc962059')
         self.assertEqual(text.count('C3_VISION_TOKEN='), 1)
         self.assertNotRegex(text, r"(?m)^.*(?:echo|printf|tee|set -x).*(?:secret|token|TOKEN)")
         self.assertLess(text.index("run_client --smoke"), text.index("(( PREFLIGHT_RC == 0 ))"))
         self.assertLess(text.index("(( PREFLIGHT_RC == 0 ))"), text.index("run_client --run-id"))
+
+    def test_torch_loader_and_smoke_fail_closed(self):
+        bash = Path("C:/Program Files/Git/bin/bash.exe") if os.name == "nt" else shutil.which("bash")
+        if not bash or not Path(bash).is_file():
+            self.skipTest("Bash is required for the chroot launch test")
+        launch = SCRIPT.read_text().split("bash -euc '", 1)[1].split("' bash ", 1)[0]
+        for case, expected in (("healthy", ["cpu", "gpu", "server"]), ("smoke", ["cpu"]),
+                               ("missing", []), ("missing_library", []), ("duplicate", []),
+                               ("escape", [])):
+            with self.subTest(case=case), TemporaryDirectory(dir=ROOT) as tmp:
+                root = Path(tmp)
+                python = root/"venv/bin/python"
+                python.parent.mkdir(parents=True)
+                python.write_bytes(b'''#!/usr/bin/env bash
+set -eu
+[[ $LD_LIBRARY_PATH == "$(realpath venv)"/lib/python3.10/site-packages/torch/lib ]]
+[[ $OMP_NUM_THREADS == 1 && $MKL_NUM_THREADS == 1 ]]
+case "$3" in
+    -) grep -q 'torch.backends.mkl.is_available()'; echo cpu; [[ $CASE != smoke ]] ;;
+    ops/c2/verify_remote_env.py) echo gpu ;;
+    c3_vision_server.py) echo server ;;
+    *) exit 90 ;;
+esac
+''')
+                python.chmod(0o700)
+                lib = root/"venv/lib/python3.10/site-packages/torch/lib"
+                if case == "escape":
+                    outside = root/"outside"
+                    outside.mkdir()
+                    (outside/"libtorch_cpu.so").touch()
+                    lib.parent.mkdir(parents=True)
+                    if os.name == "nt":
+                        import _winapi
+                        _winapi.CreateJunction(str(outside), str(lib))
+                    else:
+                        lib.symlink_to(outside, target_is_directory=True)
+                elif case != "missing":
+                    lib.mkdir(parents=True)
+                    if case != "missing_library":
+                        (lib/"libtorch_cpu.so").touch()
+                if case == "duplicate":
+                    (root/"venv/lib/python3.11/site-packages/torch/lib").mkdir(parents=True)
+                launch_env = dict(os.environ, OMP_NUM_THREADS="1", CASE=case, LD_LIBRARY_PATH="/inherited")
+                result = subprocess.run([bash, "--noprofile", "--norc", "-euc", launch,
+                                         "bash", ".", "./venv/bin/python", "18763"], cwd=root,
+                                        env=launch_env, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.stdout.splitlines(), expected, result.stderr)
+                self.assertEqual(result.returncode == 0, case == "healthy", result.stderr)
 
     def test_ready_identity_fail_closed(self):
         # Exercise the exact embedded Python check without Slurm, GPU or real credentials.

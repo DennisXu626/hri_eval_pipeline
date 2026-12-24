@@ -83,10 +83,13 @@ class FoundationStereo:
         return np.asarray(Image.fromarray(rgb).resize(self.size, Image.Resampling.BILINEAR))
 
     def __call__(self, left, right):
+        grid = self.disparity(self.resize(left), self.resize(right))
+        return native_disparity(grid)
+
+    def disparity(self, left, right):
         import torch
 
         def tensor(rgb):
-            rgb = self.resize(rgb)
             # The network normalizes RGB internally, with input range [0, 255].
             return torch.from_numpy(rgb.copy()).permute(2, 0, 1)[None].float().to("cuda:0")
 
@@ -95,8 +98,21 @@ class FoundationStereo:
             padder = self.padder(a.shape, divis_by=32, force_square=False)
             disp = self.model.forward(*padder.pad(a, b), iters=self.iterations, test_mode=True)
             grid = padder.unpad(disp.float()).cpu().numpy().squeeze()
-        require(grid.shape == self.size[::-1], "Unexpected stereo output grid")
-        return native_disparity(grid)
+        require(grid.shape == left.shape[:2], "Unexpected stereo output grid")
+        return grid
+
+    def crop_depth(self, p, masks):
+        """Resolve both silhouettes at native resolution on a common rectified crop."""
+        lo_x, lo_y, hi_x, hi_y = mask_box(masks[0] | masks[1])
+        width = min(self.size[0], hi_x-lo_x+129)
+        height = min(self.size[1], hi_y-lo_y+97)
+        if self.scale == 1. or width < hi_x-lo_x+1 or height < hi_y-lo_y+1:
+            return None
+        x = int(np.clip((lo_x+hi_x-width+1)//2, 0, WIDTH-width))
+        y = int(np.clip((lo_y+hi_y-height+1)//2, 0, HEIGHT-height))
+        region = np.s_[y:y+height, x:x+width]
+        return region, stereo_depth(self.disparity, p.robot_head_left[region],
+                                    p.robot_head_right[region], p.K, p.baseline_m)
 
 
 def stereo_depth(matcher, left, right, k=K, baseline=BASELINE):
@@ -199,6 +215,31 @@ def associate(p, depth, left, right, vertices=None, diagnostic=None):
     return masks, score, "VALID"
 
 
+def weak_stereo_pair(p, depth, objects, silhouettes):
+    """Select a bilateral, FK-overlapping prompt from weak measured correspondences."""
+    candidates = [[mask for mask, score in eye if score >= HELD_MIN_SCORE and (mask & link).any()]
+                  for eye, link in zip(objects, silhouettes)]
+    pairs = []
+    for a in candidates[0]:
+        y, x, u = stereo_pixels(p, a, depth)
+        if len(y) < max(100, .25*a.sum()):
+            continue
+        for b in candidates[1]:
+            count = b[y, u].sum()
+            support = count/max(len(y), b.sum())
+            if count >= 100 and .20 <= support < FK_OBJECT_MIN_SUPPORT:
+                pairs.append((support, (a, b)))
+    if not pairs:
+        return None
+    pairs.sort(key=lambda row: row[0], reverse=True)
+    best, pair = pairs[0]
+    # One crop cannot resolve a near-tied identity outside its field of view.
+    for support, other in pairs[1:]:
+        if best-support < .045 and any((a & b).sum() < .7*(a | b).sum() for a, b in zip(pair, other)):
+            return None
+    return pair
+
+
 def fk_silhouette(p, eye, shape, margin=0.):
     """Project the same FK capsules independently of holes in stereo depth."""
     import cv2
@@ -247,7 +288,9 @@ class GroundedSAM2:
                 return
             self.boxes[eye] = box.flatten()
 
-    def update(self, p, timed, depth=None, mesh=None, *, retry=False):
+    def update(self, p, timed, depth=None, mesh=None, *, retry=False, recover_depth=None):
+        retry_depth_changed = retry and self.object_depth is not depth
+        self.object_depth = depth
         def tiled_proposals(rgb, prompt, focus=None):
             h, w = rgb.shape[:2]
             origins = [(x, y) for y in (0, h//3) for x in (0, w//3)]
@@ -294,9 +337,10 @@ class GroundedSAM2:
                     result.append((mask, score))
             return result
 
-        # Same-frame re-registration only needs a fresh object proposal.
-        if not retry:
+        # A retry can reuse FK masks only with the depth that produced them.
+        if not retry or (p.robot_state is not None and retry_depth_changed):
             self.robot = list(robot_masks(p, depth)) if p.robot_state is not None else []
+        if not retry:
             self.mask_rejections = []
         rejected = [0, 0]
         silhouettes = {}
@@ -383,14 +427,16 @@ class GroundedSAM2:
             objects.append(object_candidates(boxes, i))
 
         if not retry:
+            # Receiver geometry still uses coarse depth if the object crop succeeds.
+            self.coarse_robot = self.robot
             self.hand_pair = associate(p, depth, *hands)
         self.association = {}
         result = associate(p, depth, *objects, mesh[0], self.association)
+        original = [list(eye) for eye in objects]
         if result[0] is None and (objects[0] or objects[1]):
             # One bounded cross-eye rescue. A projected box is only a prompt:
             # require fresh SAM evidence and repeat all geometric checks.
             y, x, u = stereo_pixels(p, np.ones_like(depth, bool), depth)
-            original = [list(eye) for eye in objects]
             for i in (0, 1):
                 seeds = []
                 for mask, score in original[1-i][:3]:
@@ -407,6 +453,28 @@ class GroundedSAM2:
                     timed("sam2", self.predictor.set_image, getattr(p, HEAD[i]))
                     objects[i].extend(object_candidates(seeds, i))
             result = associate(p, depth, *objects, mesh[0], self.association)
+        if (p.robot_state is not None and recover_depth is not None and result[2] == "NO_DETECTION"
+                and all(original) and .20 <= (self.association["association_support"] or 0.) < FK_OBJECT_MIN_SUPPORT):
+            pair = weak_stereo_pair(p, depth, original, [silhouette(i, .008) for i in (0, 1)])
+            refined = recover_depth(pair) if pair is not None else None
+            if refined is not None:
+                region, measured = refined
+                previous_depth, previous_robot = depth, self.robot
+                depth = depth.copy()
+                # Zeroes in the new crop stay zero. Do not fill holes or crop the SAM masks.
+                depth[region] = measured
+                self.robot = list(robot_masks(p, depth))
+                supported.clear()
+                candidates = [[(mask, score) for mask, score in eye if not robot_self(mask, i)]
+                              for i, eye in enumerate(original)]
+                checks = {}
+                recovered = associate(p, depth, *candidates, mesh[0], checks)
+                if recovered[2] != "NO_DETECTION":
+                    self.association, result = checks, recovered
+                if recovered[0] is not None:
+                    self.object_depth = depth
+                else:
+                    depth, self.robot = previous_depth, previous_robot
         if p.robot_state is not None and result[2] == "NO_DETECTION":
             if not any(objects):
                 self.association.update(mask_px=rejected)
@@ -737,6 +805,37 @@ def verified_confidence(score, agreement, diagnostic, held):
     return min(score, agreement)
 
 
+def refine_pinch(p, candidate, mesh, masks, depth, robot, symmetry, diagnostic):
+    """Fit translation only. The refined pose must pass the full direction check."""
+    if (p.robot_state is None or diagnostic.get("reason") != "IOU"
+            or (diagnostic["detection_score"] or 0.) < HELD_MIN_SCORE
+            or (diagnostic["association_support"] or 0.) < .75
+            or (diagnostic["depth_fit"] or 0.) < .85 or (diagnostic["depth_px"] or 0) < 80):
+        return None
+    best = candidate
+    objective = (min(diagnostic["iou"]), diagnostic["depth_fit"])
+    for step in (.0015, .00075):
+        start = best
+        for delta in np.concatenate((np.eye(3), -np.eye(3)))*step:
+            trial = start.copy()
+            trial[:3, 3] += delta
+            if np.linalg.norm(trial[:3, 3]-candidate[:3, 3]) > .003:
+                continue
+            check = {}
+            overlap, fit, hidden = reprojection(p, trial, mesh, masks, depth, robot, check)
+            if (hidden <= .85 and fit >= diagnostic["depth_fit"]
+                    and check["depth_px"] >= max(80, .9*diagnostic["depth_px"])
+                    and (overlap, fit) > objective):
+                best, objective = trial, (overlap, fit)
+    if objective[0] <= min(diagnostic["iou"]) or objective[0] < .5:
+        return None
+    check = dict(diagnostic, reversal_margin=None)
+    check.pop("reason")
+    agreement, hidden = consistency(p, best, mesh, masks, depth, robot, symmetry, check)
+    confidence = verified_confidence(check["detection_score"], agreement, check, True)
+    return (best, confidence, hidden) if confidence >= .5 else None
+
+
 class Engine(SyntheticPerceptionBackend):
     def __init__(self, stereo, segmenter, poses, hand_detector, meshes, sync, hawor=None):
         self.stereo, self.segmenter, self.poses = stereo, segmenter, poses
@@ -768,11 +867,15 @@ class Engine(SyntheticPerceptionBackend):
         self.mode = "tracking" if self.tracker.tracking else "registration"
         hand_pose = None
         first_status = None
+        crop_attempted = False
+        crop = None
 
         def lost(status):
             # A fresh registration can recover a warm failure. A missing or
             # self-only retry must not make a rejected pose propagatable.
-            if first_status == "POSE_INCONSISTENT" and status in ("NO_DETECTION", "OCCLUDED", "INSUFFICIENT_DEPTH"):
+            contradictory = first_status == "POSE_INCONSISTENT" or (crop_attempted and
+                                                                    first_status == "AMBIGUOUS_IDENTITY")
+            if contradictory and status in ("NO_DETECTION", "OCCLUDED", "INSUFFICIENT_DEPTH"):
                 status = first_status
             if first_status == "OCCLUDED" and status == "NO_DETECTION":
                 status = first_status
@@ -788,6 +891,18 @@ class Engine(SyntheticPerceptionBackend):
                                  p.K, p.baseline_m)
         mesh = self.meshes[p.asset_id]
         grounded = isinstance(self.segmenter, GroundedSAM2)
+
+        def recover_depth(masks):
+            nonlocal crop_attempted, crop
+            if not crop_attempted:
+                crop_attempted = True
+                crop = self.timed("stereo", self.stereo.crop_depth, p, masks)
+            if crop is not None:
+                (ys, xs), _ = crop
+                lo_x, lo_y, hi_x, hi_y = mask_box(masks[0] | masks[1])
+                if xs.start <= lo_x <= hi_x < xs.stop and ys.start <= lo_y <= hi_y < ys.stop:
+                    return crop
+
         if grounded and self.last is not None:
             try:
                 self.segmenter.reproject(p, self.last, mesh[0])
@@ -796,6 +911,8 @@ class Engine(SyntheticPerceptionBackend):
         # At most one same-frame re-registration after a failed warm update.
         # Even a fresh registration must be continuous with the last accepted pose.
         for attempt in range(2 if self.tracker.tracking else 1):
+            pose_depth = self.depth
+            refined_pose = False
             diagnostic = dict(mask_px=[0, 0], association_support=None, detection_score=None,
                               confidence=None, iou=None, depth_px=None, depth_fit=None,
                               hidden_ratio=None, reversal_margin=None)
@@ -808,11 +925,16 @@ class Engine(SyntheticPerceptionBackend):
                 self.segmenter.reset()
             if grounded:
                 self.masks, score, status = self.segmenter.update(
-                    p, self.timed, self.depth, mesh, retry=bool(attempt))
+                    p, self.timed, self.depth, mesh, retry=bool(attempt),
+                    recover_depth=recover_depth if isinstance(self.stereo, FoundationStereo) else None)
+                if crop_attempted:
+                    pose_depth = self.segmenter.object_depth
                 diagnostic.update(self.segmenter.association)
                 if not attempt:
+                    hand_robot = (self.segmenter.robot if pose_depth is self.depth
+                                  else self.segmenter.coarse_robot)
                     self.hand, hand_pose = self.timed("hand", receiving_hand, p, self.depth,
-                                                      self.segmenter.hand_pair, self.segmenter.robot,
+                                                      self.segmenter.hand_pair, hand_robot,
                                                       self.hand_detector, self.palm)
                     self.palm = self.hand.get("palm", {}).get("position_m")
             else:
@@ -822,15 +944,21 @@ class Engine(SyntheticPerceptionBackend):
                 continue
             diagnostic.update(mask_px=[int(mask.sum()) for mask in self.masks], detection_score=float(score))
             try:
-                candidate = self.timed("foundationpose", self.tracker.update, p, self.depth, self.masks[0])
+                candidate = self.timed("foundationpose", self.tracker.update, p, pose_depth, self.masks[0])
                 if candidate is None:
                     status = "INSUFFICIENT_DEPTH"
                     diagnostic["reason"] = status
                     continue
                 robot, held = object_visibility(p, self.segmenter, self.masks)
                 overlap, ratio = self.timed("foundationpose", consistency, p, candidate, mesh,
-                                            self.masks, self.depth, robot, self.asset["symmetry"], diagnostic)
+                                            self.masks, pose_depth, robot, self.asset["symmetry"], diagnostic)
                 confidence = verified_confidence(score, overlap, diagnostic, held)
+                if held and diagnostic.get("reason") == "IOU":
+                    refined = self.timed("foundationpose", refine_pinch, p, candidate, mesh,
+                                         self.masks, pose_depth, robot, self.asset["symmetry"], diagnostic)
+                    if refined is not None:
+                        candidate, confidence, ratio = refined
+                        refined_pose = True
                 diagnostic["confidence"] = float(confidence)
                 t = rigid(np.asarray(p.T_base_from_left) @ candidate)
             except ValueError:
@@ -859,7 +987,12 @@ class Engine(SyntheticPerceptionBackend):
                     diagnostic["reason"] = status
                     continue
             self.rejections.clear()
-            self.last, self.tracker.tracking = t, True
+            self.last = t
+            if refined_pose:
+                # Native pose_last is centered and still contains the old translation.
+                self.tracker.reset()
+            else:
+                self.tracker.tracking = True
             return pose_state(p, t, confidence, self.asset["symmetry"], ratio, hand_pose)
         return lost(status)
 

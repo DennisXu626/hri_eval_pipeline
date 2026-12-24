@@ -39,7 +39,7 @@ export C3_PUBLIC_ROOT="$client/archive/c2_latest/public"
 export C3_SCENE_XML="$client/archive/c1_latest/private/scene_linux.xml"
 export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl EGL_DEVICE_ID=0 MUJOCO_EGL_DEVICE_ID=0
 [[ -f $C3_SCENE_XML && -d .git && ! -e output && ! -L output ]]
-[[ $(git rev-parse HEAD) == 11be7eb48e003dc25bb23191ab959a93f2750ac7 ]]
+[[ $(git rev-parse HEAD) == 32f141fe2c775d44080f8b826a67e6e152e0e00d ]]
 files=(c2_worker.py c3_vision_client.py c3_vision_server.py c3_contracts.py
        hardware_contracts.py perception.py perception_assets.py ops/c2/verify_remote_env.py)
 "$python" -B - "$worker" "$inventory" "$engine" "${files[@]}" <<'PY'
@@ -166,6 +166,36 @@ mount --bind "$t" "$root/tmp"
 exec /usr/sbin/chroot "$root" /usr/bin/setpriv --no-new-privs --bounding-set=-all --inh-caps=-all \
     bash -euc '
         cd "$1"
+        # Resolve only the read-only worker venv. The interpreter itself may
+        # be a symlink to the system Python, so start from its containing venv.
+        [[ ! -L ${2%/bin/python} ]]
+        venv=$(realpath -e -- "${2%/bin/python}")
+        shopt -s nullglob
+        libs=("$venv"/lib/python*/site-packages/torch/lib)
+        if (( ${#libs[@]} != 1 )); then
+            echo "Expected one worker torch/lib directory" >&2
+            exit 1
+        fi
+        lib=$(realpath -e -- "${libs[0]}")
+        cpu=$(realpath -e -- "$lib/libtorch_cpu.so")
+        [[ -d $lib && $lib == "$venv"/* && $lib != *:* &&
+           -f $cpu && -r $cpu && $cpu == "$lib"/* ]]
+        export LD_LIBRARY_PATH="$lib" MKL_NUM_THREADS=1
+        timeout --foreground -k 2 30 "$2" -B -u - <<TORCH_CPU_SMOKE
+import ctypes
+from pathlib import Path
+import os
+import torch
+
+lib = Path(os.environ["LD_LIBRARY_PATH"])
+if Path(torch.__file__).resolve().parent != lib.parent:
+    raise SystemExit("Torch import does not match the worker library directory")
+ctypes.CDLL("libtorch_cpu.so")
+x = torch.tensor([[1., 2.], [3., 4.]], device="cpu")
+if not torch.backends.mkl.is_available() or not torch.equal(x @ x, torch.tensor([[7., 10.], [15., 22.]])):
+    raise SystemExit("Worker Torch CPU/MKL smoke failed")
+print("Worker Torch CPU/MKL smoke passed")
+TORCH_CPU_SMOKE
         "$2" -B -u ops/c2/verify_remote_env.py --gpu-smoke --public-dir "$PWD/public"
         exec "$2" -B -u c3_vision_server.py --port "$3" --stereo-scale 0.5
     ' bash "$worker" "$shared/venv/bin/python" "$port" </dev/null

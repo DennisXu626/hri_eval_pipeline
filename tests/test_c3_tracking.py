@@ -164,6 +164,48 @@ class OfferTests(unittest.TestCase):
             self.assertEqual(calls[-1], "wait_for_contact_or_release")
             self.assertTrue(rig.gripped)
 
+    def test_offer_recovery_requires_live_opposition_and_consistent_visual(self):
+        for fault in ("opposition", "saturation", "expired", "disagreement"):
+            with self.subTest(fault=fault):
+                rig = OfferFixture(True, .7062)
+                tools = C3Tools(rig, rig, tracker=InHandTracker())
+                read_pads, object_estimate = rig.pads, rig.object
+                recovery_wait = False
+                calls = []
+
+                def pads():
+                    return tuple(replace(w, force_n=(0.,)*3) if w.pad == PADS[6] and fault == "opposition"
+                                 else replace(w, saturated=True) if w.pad == PADS[5] and fault == "saturation"
+                                 else w for w in read_pads())
+
+                def object_with_disagreement(observation, asset):
+                    estimate = object_estimate(observation, asset)
+                    if estimate.pose and recovery_wait and fault == "disagreement":
+                        xyz = np.array(estimate.pose.position_m)+[.015, 0., 0.]
+                        return replace(estimate, pose=replace(estimate.pose, position_m=tuple(xyz)))
+                    return estimate
+
+                def call(tool, **args):
+                    nonlocal recovery_wait
+                    calls.append((tool, args))
+                    atomic = AtomicCall(str(len(calls)), tool, json.dumps(args))
+                    if tool == "wait_for_contact_or_release" and args.get("event") == "release":
+                        recovery_wait = True
+                        with patch.object(rig, "pads", pads):
+                            return tools.dispatch(atomic)
+                    result = tools.dispatch(atomic)
+                    if (fault == "expired" and tool == "locate_object" and result.data
+                            and result.data.source == "fk_propagated"):
+                        return replace(result, data=replace(result.data, age_s=1.49))
+                    return result
+
+                with patch.object(rig, "object", object_with_disagreement):
+                    self.assertEqual(attempt(call, True), "offer_lost")
+                self.assertEqual(recovery_wait, fault != "expired")
+                self.assertEqual(calls[-1][0], "wait_for_contact_or_release" if fault in
+                                 ("opposition", "saturation") else "locate_object")
+                self.assertTrue(rig.gripped)
+
     def test_nominal_offer_terminal_check_and_withdrawal(self):
         for retry, x in ((False, .7062), (True, .7062), (False, .80)):
             rig = OfferFixture(retry, x)

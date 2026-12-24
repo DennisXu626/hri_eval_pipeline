@@ -26,17 +26,20 @@ from test_c3_vision import Stub, TOKEN, DIGEST
 class Script:
     """Predetermined estimates with one physical sweep. Only public camera packets enter here."""
 
-    def __init__(self, engine, pinch_miss=False):
+    def __init__(self, engine, pinch_miss=False, offer_miss=False):
         self.engine = engine
         self.rows = iter(["reset", *(["miss"] if pinch_miss else []),
                           (322,-301,88), (322,-301,128), (322,-301,196), "covered",
                           (324,-301,196,10,-1,1.3), (349,-310,236,10,-1,2),
+                          *(["offer_miss"] if offer_miss else []),
                           (380,-320,259,10,0,3), (419,-320,259,10,0,3), (419,-320,261,11,-1,3)])
 
     def __call__(self, p):
         row = next(self.rows)
         if row == "miss":
             return invalid(p, "POSE_INCONSISTENT")
+        if row == "offer_miss":
+            return invalid(p, "NO_DETECTION")
         if row == "covered":
             # Controlled detector input only. Exercise real stereo association,
             # worker rejection and serialization on the public camera packet.
@@ -103,7 +106,8 @@ def replay(client, service, case, index=0, observe=None):
     trace, views, stages = {}, {}, {}
     dispatch, advance = C3Tools.dispatch, env._advance_tick
     evidence = dict(max_wrist_mm=0., max_closure_rad=0., views=views, stages=stages)
-    script = Script(service.engine, pinch_miss=case == "pinch_retry")
+    script = Script(service.engine, pinch_miss=case in ("pinch_retry", "pinch_offer_miss"),
+                    offer_miss=case in ("offer_miss", "pinch_offer_miss"))
     operator = live.attempt
 
     class Output:
@@ -244,6 +248,28 @@ class ReceiverTests(unittest.TestCase):
         self.assertEqual(result["false_propagation"], 0)
         self.assertEqual(len(result["propagated"]), 1)
         print("C3 pinch retry", result["propagated"], result["recoveries"], result["physical"])
+
+    def test_offer_stereo_miss_after_sweep_recovers_before_insertion(self):
+        result, log = replay(self.client, self.service, "offer_miss", index=2)
+        turns = log["turns"]
+        self.assertEqual(len(turns), 32)
+        self.assertEqual([r["state"] for r in turns[22:25]],
+                         ["FK_PROPAGATED", "FK_PROPAGATED", "GRASP_ANCHORED"])
+        self.assertEqual([r["tool"] for r in turns[22:26]],
+                         ["locate_object", "wait_for_contact_or_release", "locate_object", "move_ee"])
+        self.assertEqual(turns[23]["arguments"], dict(arm="right", event="release", timeout_s=.04))
+        self.assertFalse(turns[22]["result"]["data"]["visual_valid"])
+        self.assertTrue(turns[24]["result"]["data"]["visual_valid"])
+        self.assertEqual(result["stop"], "withdrawn")
+        self.assertTrue(result["handover"] and result["recovery"])
+        self.assertEqual((result["false_propagation"], len(result["recoveries"])), (0, 2))
+
+    def test_offer_stereo_miss_stops_when_pinch_spent_recovery_budget(self):
+        result, log = replay(self.client, self.service, "pinch_offer_miss", index=2)
+        self.assertEqual(len(log["turns"]), 25)
+        self.assertEqual(log["turns"][-1]["state"], "FK_PROPAGATED")
+        self.assertEqual(result["stop"], "offer_lost")
+        self.assertFalse(result["handover"])
 
     def test_physical_transfer_public_http(self):
         def check_views(env, turn, tool):

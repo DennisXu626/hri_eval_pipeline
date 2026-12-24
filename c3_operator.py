@@ -3,16 +3,18 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from c3_tracking import MAX_PROPAGATION_S, matrix
+from c3_tools import TOOL_LIMIT
 from perception_assets import PROMPTS
 
 
 def attempt(call, transport):
-    # Reserve two of the 32 calls exclusively for a fresh pinch capture.
     dispatch = call
-    remaining = 30
-    retries = 2
+    remaining = TOOL_LIMIT
+    lift_retries = 2
+    offer_retry = True
     palm = None
     motion_s = 0.
+    opposition = {"right_thumb_elastomer", "right_index_elastomer"}
 
     def call(tool, **args):
         nonlocal remaining
@@ -38,20 +40,32 @@ def attempt(call, transport):
 
     def pads(state):
         return [w.force_n for w in state.pad_wrenches
-                if w.pad in ("right_thumb_elastomer", "right_index_elastomer") and not w.saturated]
+                if w.pad in opposition and not w.saturated]
+
+    def fresh_visual(estimate, reserve):
+        if (remaining < reserve+2 or not estimate or estimate.source != "fk_propagated"
+                or estimate.propagated is None or estimate.propagated.arm != "right"
+                or not 0 <= estimate.age_s < MAX_PROPAGATION_S):
+            return None
+        # Keep the hand stationary until a fresh stereo capture is possible.
+        delay = .04 if round(estimate.age_s+.04, 9) <= MAX_PROPAGATION_S else .02
+        if round(estimate.age_s+delay, 9) > MAX_PROPAGATION_S:
+            return None
+        wait = call("wait_for_contact_or_release", arm="right", event="release", timeout_s=delay)
+        if (wait.status != "timeout" or not wait.data or not 0 < wait.data.elapsed_s <= delay
+                or round(estimate.age_s+wait.data.elapsed_s, 9) > MAX_PROPAGATION_S):
+            return None
+        summary = wait.data.recent_wrench_summary
+        if not summary or summary.saturated or not opposition.issubset(summary.active_pads):
+            return None
+        return locate()
 
     def reconfirm():
-        nonlocal retries
+        nonlocal lift_retries
         estimate = locate()
-        if retries and remaining >= 7 and estimate and estimate.source == "fk_propagated":
-            # A fresh capture needs a physical tick. Stay inside the remaining FK window.
-            delay = .04 if estimate.age_s + .04 <= MAX_PROPAGATION_S else .02
-            if estimate.age_s + delay <= MAX_PROPAGATION_S:
-                retries -= 1
-                wait = call("wait_for_contact_or_release", arm="right", event="timeout", timeout_s=delay)
-                if wait.status != "timeout":
-                    return None
-                estimate = locate()
+        if lift_retries and estimate and estimate.source == "fk_propagated":
+            lift_retries -= 1
+            estimate = fresh_visual(estimate, 7)
         return estimate if accepted(estimate) and estimate.grasp_anchored else None
 
     first = locate()
@@ -85,8 +99,8 @@ def attempt(call, transport):
     forces = pads(call("get_robot_state").data)
     if len(forces) != 2 or min(map(np.linalg.norm, forces)) < .2:
         return "no_opposition"
-    if not accepted(grasp):
-        remaining += 2
+    pinch_retried = not accepted(grasp)
+    if pinch_retried:
         wait = call("wait_for_contact_or_release", arm="right", event="timeout", timeout_s=.04)
         if wait.status != "timeout":
             return "hold_stop"
@@ -104,11 +118,11 @@ def attempt(call, transport):
     for rise in (.04, .108):
         if not move(target+[0., 0., rise], orientation):
             return "lift_stop"
-        if rise == .108 and retries == 2 and left.position_m[1] > 0.:
+        if rise == .108 and lift_retries == 2 and left.position_m[1] > 0.:
             if call("move_ee", arm="left", frame="base_link", pose_6d=stage).status != "ok":
                 return "hold_stop"
             sweep = True
-            retries = 0
+            lift_retries = 0
         estimate = reconfirm()
         if not estimate:
             return "tracking_lost"
@@ -182,14 +196,17 @@ def attempt(call, transport):
         toward = goal-visual.pose.position_m
         return matrix(visual.pose)[:3, 0] @ toward > 0.
 
-    # A reach or retry needs two calls. Always leave five for safe release.
+    # Preserve the unswept reach budget. The two spare calls on the sweep
+    # path can buy one fresh offer capture if the pinch did not need them.
+    release_calls = 5
+    reserve = release_calls + (2 if not sweep and not pinch_retried else 0)
     stride = .048
     for step in range(4):
         if not handle_first(estimate):
             return "unsafe_offer"
         delta = gap(estimate)
         distance = np.linalg.norm(delta)
-        if distance < .012 or remaining < 7:
+        if distance < .012 or remaining < reserve+2:
             break
         if resolved and delta[0] > .046:
             # Reach the height of the aperture before inserting along the shaft.
@@ -205,8 +222,13 @@ def attempt(call, transport):
         # Near extension the same Cartesian step costs more joint travel.
         # Shorten it as the measured duration approaches the tracking limit.
         stride = .75*stride if motion_s >= MAX_PROPAGATION_S - .15 else min(.09, 2*stride)
-        estimate = reconfirm()
-        if not estimate:
+        estimate = locate()
+        if estimate and estimate.source == "fk_propagated" and offer_retry:
+            offer_retry = False
+            # On the swept path, reserve the planned reaches and leave the fourth optional.
+            reach_reserve = 2*max(0, 2-step) if sweep else 0
+            estimate = fresh_visual(estimate, reserve+reach_reserve)
+        if not accepted(estimate) or not estimate.grasp_anchored:
             return "offer_lost"
     if not handle_first(estimate) or np.linalg.norm(gap(estimate)) >= .025:
         return "offer_incomplete"

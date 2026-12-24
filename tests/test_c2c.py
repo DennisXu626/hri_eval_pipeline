@@ -176,6 +176,56 @@ class AssociationTests(unittest.TestCase):
             self.assertEqual(diagnostic["association_support"], support)
             self.assertEqual(result, (None, 0., "NO_DETECTION"))
 
+    def test_weak_stereo_uses_native_common_crop_without_filling_holes(self):
+        p = replace(vision(), robot_state=(0.,)*len(JOINTS))
+        left, right = stereo(rectangle(500, 400, 100, 20))
+        initial = np.where(left & rectangle(500, 400, 100, 7), Z, 0.)
+        duplicate = [np.roll(mask, 40, 0) for mask in (left, right)]
+        tied = [[(mask, .9), (other, .9)] for mask, other in zip((left, right), duplicate)]
+        self.assertIsNone(worker.weak_stereo_pair(p, initial+np.roll(initial, 40, 0), tied,
+                                                 [left | duplicate[0], right | duplicate[1]]))
+        # Distinct images let the detector and matcher identify each eye.
+        a, b = np.zeros((HEIGHT, WIDTH, 3), np.uint8), np.ones((HEIGHT, WIDTH, 3), np.uint8)
+        p = replace(p, robot_head_left=a, robot_head_right=b)
+        class FullSAM(BoxSAM):
+            def predict(self, box, multimask_output):
+                return right if self.rgb is p.robot_head_right else left, [.95], None
+
+        segmenter = worker.GroundedSAM2(
+            lambda rgb, prompt: [(worker.mask_box(right if rgb is p.robot_head_right else left), .9)]
+            if prompt == p.object_prompt else [], FullSAM())
+        matcher = worker.FoundationStereo(None, None, scale=.5)
+        empty = [np.zeros(SHAPE, bool)]*2
+        timing = lambda name, fn, *args: fn(*args)
+        for disparity, overlap, robot_only, status in (
+                (50., True, False, "VALID"), (0., True, False, "NO_DETECTION"),
+                (50., False, False, "NO_DETECTION"), (50., True, True, "NO_DETECTION")):
+            with self.subTest(disparity=disparity, overlap=overlap, robot_only=robot_only):
+                segmenter.reset()
+                def infer(first, second):
+                    self.assertEqual(first.shape, (116, 278, 3))
+                    self.assertEqual(second.shape, first.shape)
+                    self.assertNotEqual(first[0, 0, 0], second[0, 0, 0])
+                    grid = np.full(first.shape[:2], disparity, np.float32)
+                    grid[48] = 0.  # Native row 400 had coarse depth but lacks a new match.
+                    return grid
+
+                with (patch.object(matcher, "disparity", side_effect=infer) as fine,
+                      patch.object(worker, "fk_silhouette", return_value=left | right if overlap else empty[0]),
+                      patch.object(worker, "robot_masks", side_effect=[empty, [left, right] if robot_only else empty])):
+                    masks, _, quality = segmenter.update(p, timing, initial, asymmetric(),
+                        recover_depth=lambda pair: matcher.crop_depth(p, pair))
+                self.assertEqual(quality, status)
+                self.assertEqual(fine.call_count, 2 if overlap else 0)
+                if status == "VALID":
+                    self.assertEqual(segmenter.association["association_support"], .95)
+                    np.testing.assert_array_equal(masks, [left, right])
+                    self.assertAlmostEqual(segmenter.object_depth[419, 550], Z)
+                    self.assertEqual(segmenter.object_depth[400, 550], 0.)
+                    self.assertEqual(segmenter.object_depth[399, 50], 0.)
+                else:
+                    self.assertIs(segmenter.object_depth, initial)
+
     def test_slender_noisy_edges_prefer_metric_scale(self):
         p = vision()
         vertices = np.array([[0, 0, 0], [.200, .020, .010]])
@@ -386,6 +436,48 @@ class AssociationTests(unittest.TestCase):
 
 
 class PoseTests(unittest.TestCase):
+    def test_pinch_translation_rechecks_reversal_and_resets_native_tracking(self):
+        p = replace(vision(), robot_state=(0.,)*len(JOINTS))
+        nominal = np.eye(4)
+        nominal[:3, 3] = [0., 0., .20]
+        z = nominal[2, 3]
+        # Thin stepped plate makes a sub-3 mm lateral correction observable.
+        vertices = asymmetric()[0].copy()
+        vertices[:, 1] *= .075
+        fitted = nominal.copy()
+        fitted[1, 3] += .0015
+        for symmetric in (False, True):
+            mesh = (vertices[:4], asymmetric()[1][:2]) if symmetric else (vertices, asymmetric()[1])
+            masks = [np.isfinite(worker.cad_depth(mesh, fitted, p.K, i*p.baseline_m, SHAPE))
+                     for i in range(2)]
+            depth = np.where(masks[0], z, 0.)
+            sam = Mock()
+            sam.predict.side_effect = [(mask, [.95], None) for mask in masks]
+            detect = lambda rgb, prompt: [(worker.mask_box(masks[int(rgb is p.robot_head_right)]), .46)] \
+                if prompt == p.object_prompt else []
+            segmenter = worker.GroundedSAM2(detect, sam)
+            tracker = Mock(tracking=False)
+            tracker.update.return_value = nominal
+            engine = worker.Engine(None, segmenter, {p.asset_id: tracker}, None,
+                                   {p.asset_id: mesh}, lambda: None)
+            engine.reset(dict(asset_id=p.asset_id, symmetry="identity"))
+            robot = [np.zeros(SHAPE, bool) for _ in range(2)]
+            y, x = np.argwhere(masks[0])[0]
+            robot[0][y, x] = True
+            with (patch.object(worker, "stereo_depth", return_value=depth),
+                  patch.object(worker, "robot_masks", return_value=robot),
+                  patch.object(worker, "refine_pinch", wraps=worker.refine_pinch) as refine):
+                state = engine.update(p)
+            refine.assert_called_once()
+            self.assertEqual(state.quality.valid, not symmetric)
+            if symmetric:
+                self.assertEqual(engine.rejections[0]["reason"], "IOU")
+                self.assertIsNone(engine.last)
+            else:
+                np.testing.assert_allclose(engine.last, np.asarray(p.T_base_from_left) @ fitted)
+                self.assertFalse(tracker.tracking)
+                self.assertEqual(tracker.reset.call_count, 2)
+
     def test_step_plate_direction_and_ambiguity(self):
         p, mesh = vision(), asymmetric()
         pose = np.eye(4)
@@ -670,6 +762,136 @@ class RobotSelfTests(unittest.TestCase):
                 self.assertEqual(status, "POSE_INCONSISTENT")
                 self.assertEqual(self.anchored(status), (None, "INVALID"))
 
+    def test_robot_only_retry_after_successful_stereo_crop(self):
+        q = (0.,)*len(JOINTS)
+        a, b, _ = list(robot_links(q))[7]
+        camera = np.eye(4)
+        camera[:3, 3] = (a+b)/2-[0, 0, Z]
+        p = replace(vision(), robot_state=q, T_base_from_left=camera.tolist())
+        mesh = asymmetric()
+        on_robot = np.eye(4)
+        on_robot[:3, 3] = [-.06, -.029, Z]
+        crop_z = Z*50/80
+        foreground = np.eye(4)
+        foreground[:3, 3] = [-.06, .012*crop_z/Z, crop_z]
+        arm, held = [
+            [np.isfinite(worker.cad_depth(mesh, pose, p.K, i*p.baseline_m, SHAPE)) for i in range(2)]
+            for pose in (on_robot, foreground)
+        ]
+
+        # Sparse foreground matches trigger a native crop. On coarse depth the
+        # retry proposal is completely explained by the FK link.
+        coarse = np.where(arm[0], Z, 0.)
+        coarse.flat[np.flatnonzero(held[0] & ~arm[0])[::3]] = crop_z
+        self.assertEqual([int((mask & link).sum()) for mask, link in zip(arm, robot_masks(p, coarse))],
+                         [4240, 4240])
+        wrong = foreground.copy()
+        wrong[0, 3] += .20
+        tracker = Mock(tracking=True)
+        tracker.update.side_effect = [wrong, on_robot]
+        sam = Mock()
+
+        def predict(**kwargs):
+            eye = int(sam.set_image.call_args.args[0] is p.robot_head_right)
+            return (arm if tracker.update.called else held)[eye], [.95], None
+
+        sam.predict.side_effect = predict
+        segment = worker.GroundedSAM2(lambda rgb, prompt: [([0, 0, 1, 1], .9)]
+                                     if prompt == p.object_prompt else [], sam)
+        matcher = worker.FoundationStereo(None, None, scale=.5)
+        engine = worker.Engine(matcher, segment, {p.asset_id: tracker}, None,
+                               {p.asset_id: mesh}, lambda: None)
+        engine.reset(dict(asset_id=p.asset_id, symmetry="identity"))
+        engine.last = camera @ on_robot
+
+        stereo_depth = worker.stereo_depth
+        with (patch.object(worker, "stereo_depth", side_effect=lambda infer, *args:
+                           coarse if infer is matcher else stereo_depth(infer, *args)),
+              patch.object(matcher, "disparity", side_effect=lambda left, right: np.full(left.shape[:2], 80.)),
+              patch.object(matcher, "crop_depth", wraps=matcher.crop_depth) as crop):
+            state = engine.update(p)
+
+        crop.assert_called_once()
+        self.assertEqual(state.quality.status, "POSE_INCONSISTENT")
+        first, retry = engine.rejections
+        self.assertEqual(first["association_support"], 1.)
+        self.assertEqual(first["reason"], "IOU")
+        self.assertEqual(retry["reason"], "NO_DETECTION")
+        tracker.update.assert_called_once()
+        self.assertEqual([(row["reason"], row["measured_px"]) for row in segment.mask_rejections],
+                         [("ROBOT_SELF_MASK", 4240), ("ROBOT_SELF_MASK", 4240)])
+
+    def test_receiving_hand_excludes_coarse_robot_after_successful_stereo_crop(self):
+        q = (0.,)*len(JOINTS)
+        a, b, _ = list(robot_links(q))[7]
+        camera = np.eye(4)
+        camera[:3, 3] = (a+b)/2-[0, 0, Z]
+        p = replace(vision(), robot_state=q, T_base_from_left=camera.tolist())
+        mesh = asymmetric()
+        crop_z = Z*50/80
+        object_pose = np.eye(4)
+        object_pose[:3, 3] = [-.06, .012*crop_z/Z, crop_z]
+        held = [np.isfinite(worker.cad_depth(mesh, object_pose, p.K, i*p.baseline_m, SHAPE))
+                for i in range(2)]
+        hand = stereo(rectangle(600, 340, 80, 120))
+        # The arm patch borders the hand and falls inside the object crop.
+        arm = stereo(rectangle(610, 460, 60, 40))
+        coarse = np.where(hand[0] | arm[0], Z, 0.)
+        coarse.flat[np.flatnonzero(held[0])[::3]] = crop_z
+        coarse_robot = robot_masks(p, coarse)
+
+        sam = Mock()
+
+        def predict(*, box, multimask_output):
+            eye = int(sam.set_image.call_args.args[0] is p.robot_head_right)
+            mask = hand[eye] if np.array_equal(box, worker.mask_box(hand[eye])) else held[eye]
+            return mask, [.95], None
+
+        def detect(rgb, prompt):
+            eye = int(rgb is p.robot_head_right)
+            masks = held if prompt == p.object_prompt else hand
+            return [(worker.mask_box(masks[eye]), .9)]
+
+        sam.predict.side_effect = predict
+        segment = worker.GroundedSAM2(detect, sam)
+        matcher = worker.FoundationStereo(None, None, scale=.5)
+        tracker = Mock(tracking=False)
+        tracker.update.return_value = object_pose
+        engine = worker.Engine(matcher, segment, {p.asset_id: tracker}, None,
+                               {p.asset_id: mesh}, lambda: None)
+        engine.reset(dict(asset_id=p.asset_id, symmetry="identity"))
+
+        stereo_depth = worker.stereo_depth
+        with (patch.object(worker, "stereo_depth", side_effect=lambda infer, *args:
+                           coarse if infer is matcher else stereo_depth(infer, *args)),
+              patch.object(matcher, "disparity", side_effect=lambda left, right: np.full(left.shape[:2], 80.)),
+              patch.object(matcher, "crop_depth", wraps=matcher.crop_depth) as crop,
+              patch.object(worker, "receiving_hand", wraps=worker.receiving_hand) as receive):
+            state = engine.update(p)
+
+        crop.assert_called_once()
+        self.assertTrue(state.quality.valid)
+        tracker.update.assert_called_once()
+        self.assertIsNot(segment.object_depth, coarse)
+        self.assertIs(tracker.update.call_args.args[1], segment.object_depth)
+        np.testing.assert_array_equal(segment.robot, robot_masks(p, segment.object_depth))
+        self.assertEqual([int((mask & link).sum()) for mask, link in zip(arm, coarse_robot)], [2400, 2400])
+        self.assertEqual([int((mask & link).sum()) for mask, link in zip(arm, segment.robot)], [0, 0])
+
+        baseline, baseline_pose = worker.receiving_hand(p, coarse, segment.hand_pair, coarse_robot)
+        mixed, _ = worker.receiving_hand(p, coarse, segment.hand_pair, segment.robot)
+        self.assertNotIn("wrist", baseline)
+        self.assertIn("wrist", mixed)
+        shift = np.linalg.norm(np.subtract(mixed["palm"]["position_m"], baseline["palm"]["position_m"]))
+        self.assertGreater(shift, .005)
+
+        receive.assert_called_once()
+        self.assertIs(receive.call_args.args[1], coarse)
+        self.assertEqual([int((mask & link).sum()) for mask, link in zip(arm, receive.call_args.args[3])],
+                         [2400, 2400])
+        self.assertEqual(engine.hand, baseline)
+        self.assertEqual(state.estimated_receiver_hand, baseline_pose)
+
     def test_monocular_survivor_after_robot_only_rescue(self):
         p = replace(vision(), robot_state=(0.,)*len(JOINTS))
         arm = stereo(rectangle(100, 90, 500, 280))
@@ -734,6 +956,22 @@ class RobotSelfTests(unittest.TestCase):
 
 
 class GraspVerificationTests(unittest.TestCase):
+    def test_r11c_cup_refinement_ineligible(self):
+        import json
+        from c3b_live_validate import DESTINATION
+
+        rows = json.loads((DESTINATION/"c3b_20261222_r11c/consistency.json").read_bytes())
+        rejects = {r["packet"][:8]: r for r in rows if r["encoder_fk"] != "VALID"}
+        self.assertEqual(set(rejects), {"a1034c4a", "9adad07c"})
+        p = replace(vision(), robot_state=(0.,)*len(JOINTS))
+        for key, reason in (("a1034c4a", "REVERSAL_MARGIN"), ("9adad07c", "IOU")):
+            row = rejects[key]
+            self.assertEqual(row["encoder_fk"], "POSE_INCONSISTENT")
+            self.assertFalse(row.get("flip", False))
+            rejection, = next(rpc["rejections"] for rpc in row["rpc"] if rpc.get("rejections"))
+            self.assertEqual(rejection["reason"], reason)
+            self.assertIsNone(worker.refine_pinch(p, None, None, None, None, None, "axial_z", rejection))
+
     def test_r6_offer_and_bilateral_support_boundary(self):
         import json
         from c3b_live_validate import DESTINATION
@@ -867,6 +1105,7 @@ class GraspVerificationTests(unittest.TestCase):
                 prediction = json.loads((folder / name).read_bytes())
                 q = prediction["quality"]
                 self.assertIsNone(p.robot_state)
+                self.assertIsNone(worker.refine_pinch(p, None, None, None, None, None, "identity", {}))
                 robot, held = worker.object_visibility(p, Mock(spec=worker.GroundedSAM2), None)
                 self.assertIsNone(robot)
                 self.assertFalse(held)
