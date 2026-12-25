@@ -34,6 +34,7 @@ class C3MuJoCo:
     def __init__(self, scene=SCENE, *, seed=0, render=True, receiver_plan=ReceiverPlan(), scene_xml=None):
         self.sensor_listener = None
         self._physics_listener = None
+        self._safety_listener = None
         self._receiver_plan = receiver_plan
         self._model = model = (mj.MjModel.from_xml_path(str(scene)) if scene_xml is None
                                else mj.MjModel.from_xml_string(scene_xml))
@@ -145,7 +146,11 @@ class C3MuJoCo:
                             contact_guard=False, return_contacts=False)
             ms = self._ticks * SUBSTEPS + i
             self._receiver.step(data, i+1)
+            if self._safety_listener is not None:
+                self._safety_listener.begin_step(model, data, ms)
             mj.mj_step(model, data)
+            if self._safety_listener is not None:
+                self._safety_listener.end_step(model, data, ms)
             if self._physics_listener is not None:
                 self._physics_listener(model, data)
             self._pads.sample(model, data, ms * .001)

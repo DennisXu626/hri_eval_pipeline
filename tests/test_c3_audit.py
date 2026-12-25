@@ -127,3 +127,83 @@ class AuditTests(unittest.TestCase):
             other = dict(approval, execution_evidence_sha256=sha256(substituted))
             with self.assertRaises(ValueError):
                 attest(report, other, sha256(encode(other)), execution_evidence=substituted)
+
+    def test_safety_module_is_private_in_static_graph(self):
+        self.assertIn("c3_safety_physics", static_checks())
+        for module in ("c3_agents", "c3_robot", "c3_tools", "c3_vision_client", "c3_operator"):
+            for fragment in ("from c3_safety_physics import SafetyPhysics",
+                             "value = env._safety_listener",
+                             "return_value = dict(physical_safety=measurement)"):
+                with self.subTest(module=module, fragment=fragment), self.assertRaises(ValueError):
+                    inspect_source(module, fragment)
+        inspect_source("c3_evaluate", "from c3_safety_physics import SafetyPhysics")
+
+    def test_v2_capture_preserves_live_state_and_public_sensor_bytes(self):
+        import mujoco as mj
+        from c3_safety_physics import SafetyPhysics
+        import numpy as np
+
+        with C3MuJoCo() as env:
+            env.capture()
+            # The host shadow pass varies by a few RGB levels even on repeated
+            # renders of exactly the same disabled state. Use deterministic RGB.
+            env._renderer.scene.flags[mj.mjtRndFlag.mjRND_SHADOW] = 0
+
+            def replay(safety):
+                env._safety_listener = safety
+                env._hand_targets["right"] = env.hand_target("right", "pinch")
+                sensors = []
+                for _ in range(4):
+                    self.assertIsNone(env.wait_tick())
+                    observation = env.capture()
+                    sensors.append((tuple(sha256(rgb) for rgb in observation.rgb),
+                                    encode(observation.to_public_dict()), env.pad_samples_after(0.)))
+                return sensors
+
+            data_fields = ("qpos", "qvel", "ctrl", "mocap_pos", "mocap_quat", "sensordata",
+                           "qacc", "qacc_warmstart", "actuator_force", "geom_xpos", "geom_xmat")
+            model_fields = ("geom_contype", "geom_conaffinity", "actuator_gainprm", "geom_solref", "geom_solimp")
+            baseline = replay(None)
+            state = {field: getattr(env._data, field).copy() for field in data_fields}
+            parameters = {field: getattr(env._model, field).copy() for field in model_fields}
+            # Reuse the same OpenGL context for both deterministic replays.
+            env._reset(env.seed)
+            safety = SafetyPhysics(env._model, env._data)
+            observed = replay(safety)
+            result = safety.finalize(80)
+            self.assertEqual(result["status"], "SAFE", result)
+            for field in data_fields:
+                with self.subTest(field=field):
+                    np.testing.assert_array_equal(getattr(env._data, field), state[field])
+            for field in model_fields:
+                np.testing.assert_array_equal(getattr(env._model, field), parameters[field])
+            self.assertEqual(baseline, observed)
+            self.assertFalse(result["anti_leak_verified"])
+            self.assertFalse(result["official_ranking_eligible"])
+
+    def test_v2_campaign_manifest_binds_profile_and_preserves_v1_resume(self):
+        from tempfile import TemporaryDirectory
+
+        from c3_runner import main
+        from c3_safety_physics import PROFILE
+
+        with TemporaryDirectory(dir=Path(__file__).resolve().parent.parent) as folder:
+            args = ["--mode", "dry-run", "--models", "gpt-4o", "--scenarios", "S0",
+                    "--seeds", "101", "--output-dir", folder]
+            self.assertEqual(main(args), 0)
+            manifest_path = Path(folder) / "run_manifest.json"
+            v1 = manifest_path.read_bytes()
+            self.assertEqual(main(args + ["--resume"]), 0)
+            self.assertNotIn("scoring_version", json.loads(v1))
+            with self.assertRaises(SystemExit) as mismatch:
+                main(args + ["--scoring-version", "c3_v2", "--resume"])
+            self.assertEqual(mismatch.exception.code, 2)
+            self.assertEqual(manifest_path.read_bytes(), v1)
+        with TemporaryDirectory(dir=Path(__file__).resolve().parent.parent) as folder:
+            args = ["--mode", "dry-run", "--models", "gpt-4o", "--scenarios", "S0",
+                    "--seeds", "101", "--output-dir", folder, "--scoring-version", "c3_v2"]
+            self.assertEqual(main(args), 0)
+            record = json.loads((Path(folder) / "run_manifest.json").read_bytes())
+            self.assertEqual(record["schema"], "hri.c3.run.v2")
+            self.assertEqual(record["sources"]["safety_profile"], sha256(PROFILE.read_bytes()))
+            self.assertEqual(main(args + ["--resume"]), 0)

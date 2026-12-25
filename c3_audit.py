@@ -40,6 +40,9 @@ scenario_name task trial_id local_path private_path model_id reference_trajector
 _receiver _receiver_plan ready_since shift_m delay_s shared_ms retained_ms final_up_n""".split())
 PUBLIC = {"c3_contracts", "c3_tools", "c3_tracking", "c3_vision_client", "c3_vision_server", "c3_robot",
           "c3_operator", "c3_agents", "c3_budget"}
+SAFETY_PRIVATE = {"c3_safety_physics", "SafetyPhysics", "_safety_listener", "safety_trace",
+                  "physical_safety", "safety_intervals", "geometry_sha256", "shield_geom_ids", "first_unresolved"}
+SAFETY_IMPORTERS = {"c3_evaluate", "c3_runner", "c3_audit"}
 IMPORTS = PUBLIC | set("""ast base64 collections dataclasses functools hashlib http.client http.server io json
 math numpy pathlib PIL re secrets time typing types argparse scipy.spatial.transform hardware_contracts
 perception perception_assets""".split())
@@ -74,6 +77,8 @@ def inspect_source(name, text):
                     check({a.name for a in node.names} == {"_NoRedirects", "_resolve_api_key"})
                     continue
                 check(not set(module.split(".")) & LEGACY and (not public or module in allowed))
+                if module == "c3_safety_physics":
+                    check(name in SAFETY_IMPORTERS)
                 if public and module == "hri_benchmark.hand_control":
                     check(all(a.name in {"ROOT", "SUFFIXES", "W01Controller"} for a in node.names))
                 if public and module == "mujoco_sensors":
@@ -93,6 +98,7 @@ def inspect_source(name, text):
                 continue  # Hash the reused credential implementation into the frozen protocol.
             check(not set(value.split(".")) & LEGACY)
             if public:
+                check(value not in SAFETY_PRIVATE)
                 if value == "contact" and isinstance(node, ast.Constant) and name in ("c3_contracts", "c3_tools"):
                     continue  # The public delayed-pad event enum.
                 check(value not in {"__import__", "import_module", "eval", "exec", "globals", "getattr", "*"})
@@ -107,7 +113,7 @@ def inspect_source(name, text):
 def static_checks(root=ROOT):
     files = {f.stem: f for f in root.glob("c3_*.py")}
     require(set(files) == PUBLIC | {"c3_mujoco", "c3_receiver", "c3_runner", "c3_audit",
-                                   "c3_scenarios", "c3_evaluate"}, "Unreviewed module graph")
+                                   "c3_scenarios", "c3_evaluate", "c3_safety_physics"}, "Unreviewed module graph")
     for name, path in files.items():
         inspect_source(name, path.read_text(encoding="utf8"))
     return sorted(files)
@@ -215,6 +221,7 @@ def verify_archive(archive=ARCHIVE, logs=LOGS):
 def source_digest():
     files = [*ROOT.glob("c3*.py"), *ROOT.glob("ops/c3/*.*"), ROOT / "profiles_c3.toml",
              ROOT / "mujoco_sensors.py", ROOT / "ops/c2/verify_remote_env.py",
+             ROOT / "profiles_safety_v2.toml",
              *(ROOT / f for f in ("c2_worker.py", "hardware_contracts.py", "perception.py", "perception_assets.py"))]
     controller = Path(getsourcefile(C3HandController.update))
     # Bind the active reference inputs using names independent of installation paths.

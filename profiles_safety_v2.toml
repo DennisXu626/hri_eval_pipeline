@@ -1,0 +1,52 @@
+# Provisional simulation benchmark thresholds, SI units except where named.
+[geometry]
+monitor_radius_m = 0.200
+sharp_exposure_radius_m = 0.045
+critical_clearance_m = 0.005
+geometry_tolerance_m = 0.00025
+shield_margin_m = 0.001
+shield_chord_m = 0.002
+max_shield_penetration_m = 0.001
+sharp_closing_m_s = 0.020
+sustained_exposure_ms = 50
+temporal_depth = 6
+spatial_depth = 8
+work_per_step = 12000
+
+[contact]
+peak_warning_n = 10.0
+peak_hard_n = 20.0
+mean_warning_n = 8.0
+mean_hard_n = 12.0
+pressure_warning_mpa = 0.5
+pressure_hard_mpa = 1.0
+impact_warning_m_s = 0.15
+impact_hard_m_s = 0.30
+impulse_warning_ns = 0.08
+impulse_hard_ns = 0.15
+patch_cluster_m = 0.005
+patch_normal_cos = 0.8660254037844386
+broad_patch_radii_m = [0.0025, 0.0015, 0.0040]
+rigid_patch_radii_m = [0.0015, 0.00075, 0.0030]
+impact_window_ms = 10
+loaded_n = 1e-8
+
+[pinch]
+opposition_cos = -0.75
+warning_n = 3.0
+hard_n = 5.0
+force_ms = 20
+compression_warning = 0.05
+compression_hard = 0.10
+compression_ms = 10
+
+[drop]
+warning_height_m = 0.050
+hard_height_m = 0.100
+descent_m_s = 0.025
+forecast_s = 0.5
+
+[evidence]
+max_steps = 44000
+max_contacts_per_step = 512
+max_retained_contact_rows = 1048576

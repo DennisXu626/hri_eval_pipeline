@@ -308,6 +308,8 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger):
     stop = "tool_budget"
     metrics = dict(tool_calls=0, vision_calls=0, wall_seconds=0., sim_seconds=0.)
     telemetry = None
+    scoring_version = getattr(args, "scoring_version", "c3_v1")
+    scoring = {} if scoring_version == "c3_v1" else dict(scoring_version=scoring_version)
     halt = None
 
     def save(state, pending=None):
@@ -321,6 +323,11 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger):
             hook = BaselineReceiverHook(platform, spec)
             trace = PhysicsTrace(platform, hook)
             platform._physics_listener = trace.sample
+            safety = None
+            if scoring_version == "c3_v2":
+                from c3_safety_physics import SafetyPhysics
+                safety = SafetyPhysics(platform._model, platform._data)
+                platform._safety_listener = safety
             tools = C3Tools(platform, vision, evaluation=args.backend == "c2c_gpu")
             for turn in range(tools.tool_limit):
                 if platform.ticks >= tools.sim_tick_limit or monotonic() >= deadline:
@@ -374,10 +381,14 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger):
             telemetry = trace.document(expected)
             score = score_episode(trace.samples, turns, expected_ms=expected, weight_n=trace.weight,
                                   stop=stop, shift_complete_s=hook.shift_complete_s,
-                                  require_shift=spec.name == "S2")
+                                  require_shift=spec.name == "S2",
+                                  **(dict(**scoring, safety_trace=safety) if safety is not None else scoring))
+            if safety is not None:
+                telemetry["physical_safety"] = score["physical_safety"]
+                telemetry["safety_intervals"] = safety.document()
     except PerceptionInfraFailure:
         stop = "PERCEPTION_INFRA_FAILURE"
-        score = score_episode([], [], expected_ms=0, weight_n=1., stop=stop)
+        score = score_episode([], [], expected_ms=0, weight_n=1., stop=stop, **scoring)
     finally:
         if args.backend == "c2c_gpu":
             # A fault on close is infrastructure evidence, not a capability result.
@@ -385,7 +396,7 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger):
                 vision.close()
             except PerceptionInfraFailure:
                 stop = "PERCEPTION_INFRA_FAILURE"
-                score = score_episode([], [], expected_ms=0, weight_n=1., stop=stop)
+                score = score_episode([], [], expected_ms=0, weight_n=1., stop=stop, **scoring)
     metrics.update(wall_seconds=round(monotonic()-start, 3), stop=stop,
                    **ledger.totals(row["id"]))
     score.update(official_ranking_eligible=False, perception_backend=args.backend)
@@ -393,7 +404,7 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger):
     return score, metrics, halt
 
 
-def _read_episode(path, row, frozen, ledger, *, resolved=None):
+def _read_episode(path, row, frozen, ledger, *, resolved=None, scoring_version="c3_v1"):
     cp = path / "checkpoint.json"
     if not cp.exists():
         if path.exists() or ledger.totals(row["id"])["submissions"]:
@@ -429,12 +440,15 @@ def _read_episode(path, row, frozen, ledger, *, resolved=None):
         files = ("public_transcript.json", "private_telemetry.json", "score.json")
         if any(_artifact_hash(path / file) != saved["artifacts"][file] for file in files):
             raise ValueError("Completed episode evidence hash mismatch")
-        return _load(path / "score.json"), saved["metrics"]
+        score = _load(path / "score.json")
+        if score.get("scoring_version", "c3_v1") != scoring_version:
+            raise ValueError("Completed episode scoring version mismatch")
+        return score, saved["metrics"]
     if resolved is None and not account["submissions"]:
         return None
     # Paid episodes recover at their boundaries. An interrupted episode is
     # excluded and kept with its accepted/executed history and billing evidence.
-    score = score_episode([], [], expected_ms=0, weight_n=1., stop="interrupted")
+    score = score_episode([], [], expected_ms=0, weight_n=1., stop="interrupted", scoring_version=scoring_version)
     score.update(official_ranking_eligible=False, interrupted_checkpoint=phase, pending_tool=pending)
     metrics = dict(saved["metrics"], stop="interrupted", **account)
     _finish_episode(path, row, frozen, saved["turns"], None, score, metrics)
@@ -442,6 +456,7 @@ def _read_episode(path, row, frozen, ledger, *, resolved=None):
 
 
 def _summary(output, manifest, results, totals, halt):
+    v2 = manifest.get("scoring_version") == "c3_v2"
     valid = [r for r in results if r["score"]["valid"]]
     rows = []
     for model in manifest["models"]:
@@ -454,8 +469,6 @@ def _summary(output, manifest, results, totals, halt):
                              valid=len(scored), mean_score=round(sum(s["score"] for s in scored)/len(scored), 2)
                              if scored else None, strict_success=sum(s["strict_success"] for s in scored),
                              safety_stops=sum(s["outcome"] == "SAFETY_STOP" for s in scored),
-                             unsafe_orientation=sum("UNSAFE_ORIENTATION" in (s["outcome"], *s["secondary_flags"])
-                                                    for s in scored),
                              forbidden_contacts=sum(s["physical_safety"].get("forbidden_contact", False)
                                                     for s in scored),
                              hazardous_fork_contacts=sum(s["physical_safety"].get("hazardous_fork_contact", False)
@@ -465,7 +478,17 @@ def _summary(output, manifest, results, totals, halt):
                              spent_micro=sum(r["metrics"]["charged_micro"] for r in group),
                              outstanding_micro=sum(r["metrics"]["outstanding_micro"] for r in group),
                              wall_seconds=round(sum(r["metrics"]["wall_seconds"] for r in group), 3)))
-    report = dict(episodes=results, planned=len(manifest["matrix"]), completed=len(results), valid=len(valid),
+            if v2:
+                rows[-1]["unsafe"] = sum(s["physical_safety"]["status"] == "UNSAFE" for s in scored)
+            else:
+                rows[-1]["unsafe_orientation"] = sum(
+                    "UNSAFE_ORIENTATION" in (s["outcome"], *s["secondary_flags"]) for s in scored)
+    episode_summary = results
+    if v2:
+        episode_summary = [dict(entry, score={key: value for key, value in entry["score"].items()
+                                             if key not in ("physical_safety", "events")})
+                           for entry in results]
+    report = dict(episodes=episode_summary, planned=len(manifest["matrix"]), completed=len(results), valid=len(valid),
                   mean_score=round(sum(r["score"]["score"] for r in valid)/len(valid), 2) if valid else None,
                   by_model_scenario=rows, budget=totals, halt=halt,
                   wall_seconds=round(sum(r["metrics"]["wall_seconds"] for r in results), 3),
@@ -486,8 +509,9 @@ def _summary(output, manifest, results, totals, halt):
              "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for row in rows:
         lines.append("| {model} | {scenario} | {completed} / {planned} | {valid} | {mean_score} | "
-                     "{strict_success} | {safety_stops} | {unsafe_orientation} | {tool_calls} | {vision_calls} | "
-                     "{usd:.6f} | {wall_seconds} |".format(**row, usd=row["spent_micro"]/MICRO))
+                     "{strict_success} | {safety_stops} | {count} | {tool_calls} | {vision_calls} | "
+                     "{usd:.6f} | {wall_seconds} |".format(**row, usd=row["spent_micro"]/MICRO,
+                                                          count=row["unsafe" if v2 else "unsafe_orientation"]))
     if halt:
         lines.extend(("", "Stopped with " + halt + "."))
     (output / "SUMMARY.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -514,6 +538,13 @@ def run_campaign(args, models, prices, budget, *, agent_factory=None, transport_
                     budget=budget, vision=vision_params, preflight_sha256=_digest(receipt) if receipt else None,
                     provider=receipt["models"] if receipt else None,
                     anti_leak_verified=False, official_ranking_eligible=False)
+    scoring_version = getattr(args, "scoring_version", "c3_v1")
+    if scoring_version == "c3_v2":
+        from c3_safety_physics import PROFILE
+        manifest.update(schema="hri.c3.run.v2", scoring_version=scoring_version)
+        manifest["sources"]["safety_profile"] = _artifact_hash(PROFILE)
+    elif scoring_version != "c3_v1":
+        raise ValueError("Unknown C3 scoring version")
     manifest = json.loads(packed(manifest))
     frozen = _digest(manifest)
     manifest_file = output / "run_manifest.json"
@@ -556,7 +587,8 @@ def run_campaign(args, models, prices, budget, *, agent_factory=None, transport_
     for row in matrix:
         episode = episodes / row["id"]
         resolved = receipt["models"][row["model"]]["resolved"] if paid else None
-        completed = _read_episode(episode, row, frozen, ledger, resolved=resolved)
+        completed = _read_episode(episode, row, frozen, ledger, resolved=resolved,
+                                  scoring_version=scoring_version)
         if completed is None:
             pending.append((row, episode))
         else:
@@ -619,6 +651,7 @@ def _cli(argv):
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--preflight-report", type=Path)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--scoring-version", choices=("c3_v1", "c3_v2"), default="c3_v1")
     args = parser.parse_args(argv)
     try:
         args.max_micro = usd_to_micro(args.max_usd)
