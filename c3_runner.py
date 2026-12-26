@@ -14,10 +14,13 @@ from urllib.parse import urlsplit
 
 from c3_agents import (ModelProfile, OpenAIC3Agent, OpenAITransport, ProviderCircuit,
                        ProviderFailure, ScriptedC3Agent, packed, probe_contexts)
-from c3_budget import BudgetLedger, BudgetStop, HARD_CAP, MICRO, Price, exclusive, quote, usd_to_micro
+from c3_budget import BudgetLedger, BudgetStop, HARD_CAP, MICRO, Price, RoleLimit, exclusive, quote, usd_to_micro
 from c3_contracts import AtomicCall, AtomicResult, tool_schemas
 from c3_evaluate import PhysicsTrace, physical_safety_diagnostics, score_episode, write_json
-from c3_scenarios import BaselineReceiverHook, SCENARIOS, SEEDS, make_platform, scenario_spec
+from c3_human_llm import MODES, PROFILE as HUMAN_PROFILE, HumanAction, LiveHumanPolicy, MockHumanTransport, human_profile
+from c3_receiver import POSTURES
+from c3_scenarios import (BaselineReceiverHook, HUMAN_SCRIPTS, SCENARIOS, SEEDS, V2_SCENARIOS,
+                          frozen_human_script, make_platform, scenario_spec)
 from c3_mujoco import C3MuJoCo, CALIBRATION, SCENE
 from c3_tools import CIMockVision, CISGBMVision, C3Tools
 from c3_vision_client import PerceptionInfraFailure, VisionClient, engine_digest
@@ -164,11 +167,17 @@ def _verify_prices(models, prices):
         profile.verify_price(prices.get(name))
 
 
-def matched_matrix(models, scenarios, seeds):
+def matched_matrix(models, scenarios, seeds, *, human_mode="legacy"):
     # Frozen round-robin within matched blocks so each model sees each order.
-    return [dict(id=f"e{block:02d}-{name}", model=name, spec=asdict(scenario_spec(scenario, seed)))
-            for block, (scenario, seed) in enumerate((s, seed) for s in scenarios for seed in seeds)
-            for name in models[block % len(models):] + models[:block % len(models)]]
+    matrix = [dict(id=f"e{block:02d}-{name}", model=name, spec=asdict(scenario_spec(scenario, seed)))
+              for block, (scenario, seed) in enumerate((s, seed) for s in scenarios for seed in seeds)
+              for name in models[block % len(models):] + models[:block % len(models)]]
+    for row in matrix:
+        if human_mode == "frozen":
+            row["human_script_sha256"] = frozen_human_script(row["spec"]["name"], row["spec"]["seed"]).sha256
+        elif human_mode == "live":
+            row.update(robot_account_id=row["id"] + "-robot", human_account_id=row["id"] + "-human")
+    return matrix
 
 
 def _frozen_sources():
@@ -179,11 +188,12 @@ def _frozen_sources():
                 tools=_digest(tool_schemas()))
 
 
-def _new_ledger(output, digest, prices, cap, budget, *, resume=False):
-    return BudgetLedger(output / "budget_ledger.jsonl", run_id=digest[:24], prices=prices, ceiling=cap,
+def _new_ledger(output, digest, prices, cap, budget, *, resume=False, **role_config):
+    return BudgetLedger(output / "budget_ledger.jsonl", run_id=digest if role_config else digest[:24],
+                        prices=prices, ceiling=cap,
                         episode_inputs=budget["episode_input_tokens"], episode_outputs=budget["episode_output_tokens"],
                         decision_inputs=budget["decision_input_tokens"], decision_outputs=budget["decision_output_tokens"],
-                        retry_limit=budget["campaign_retry_attempts"], require_existing=resume)
+                        retry_limit=budget["campaign_retry_attempts"], require_existing=resume, **role_config)
 
 
 def _live_transport():
@@ -300,8 +310,9 @@ def _finish_episode(path, row, frozen, turns, telemetry, score, metrics):
     _checkpoint(path, row, frozen, state="completed", turns=turns, metrics=metrics, artifacts=artifacts)
 
 
-def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, biomechanics=None):
+def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, biomechanics=None, human_policy=None):
     spec = scenario_spec(row["spec"]["name"], row["spec"]["seed"])
+    robot_account = row.get("robot_account_id", row["id"])
     turns, previous = [], None
     start = monotonic()
     deadline = start + WALL_LIMIT_S
@@ -320,8 +331,10 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, bio
     try:
         if args.backend == "c2c_gpu":
             vision.reset()
-        with make_platform(spec) as platform:
-            hook = BaselineReceiverHook(platform, spec)
+        platform_args = {} if human_policy is None else {"human_policy": human_policy}
+        with make_platform(spec, **platform_args) as platform:
+            independent = spec.name in V2_SCENARIOS
+            hook = None if independent else BaselineReceiverHook(platform, spec)
             trace = PhysicsTrace(platform, hook, biomechanics=biomechanics is not None)
             platform._physics_listener = trace.sample
             safety = None
@@ -353,7 +366,7 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, bio
                 request = dict(tool=call.tool, arguments=call.arguments())
                 if isinstance(agent, OpenAIC3Agent):
                     request["provider_model"] = agent.resolved
-                    metrics.update(ledger.totals(row["id"]))
+                    metrics.update(ledger.totals(robot_account))
                 save("accepted", pending=request)
                 trace.command(call)
                 result = tools.dispatch(call)
@@ -364,6 +377,11 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, bio
                 metrics.update(tool_calls=tools.calls, vision_calls=tools.vision_updates,
                                sim_seconds=platform.timestamp_s)
                 save("executed")
+                if human_policy is not None:
+                    own_account = ledger.totals(row["human_account_id"])
+                    if own_account["unresolved"] or own_account["overruns"]:
+                        halt, stop = "budget_review", "uncertain"
+                        break
                 if result.error:
                     if result.error.code == "PERCEPTION_INFRA_FAILURE":
                         stop = result.error.code
@@ -380,9 +398,17 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, bio
                     break
             expected = platform.ticks * 20
             telemetry = trace.document(expected)
+            if independent:
+                telemetry["human_actor"] = platform._human_document()
+                shift_complete_s = platform._receiver.shift_complete_s
+                telemetry["shift_complete_s"] = shift_complete_s
+                if telemetry["human_actor"]["script_sha256"] != row.get("human_script_sha256"):
+                    raise ValueError("Executed human script differs from frozen campaign")
+            else:
+                shift_complete_s = hook.shift_complete_s
             score = score_episode(trace.samples, turns, expected_ms=expected, weight_n=trace.weight,
-                                  stop=stop, shift_complete_s=hook.shift_complete_s,
-                                  require_shift=spec.name == "S2",
+                                  stop=stop, shift_complete_s=shift_complete_s,
+                                  require_shift=spec.name in ("S2", "V2_SHIFT"),
                                   safety_trace=None if parallel_safety else safety, **scoring)
             if safety is not None:
                 telemetry["physical_safety"] = (physical_safety_diagnostics(safety, trace.samples, expected)
@@ -400,7 +426,9 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, bio
                 stop = "PERCEPTION_INFRA_FAILURE"
                 score = score_episode([], [], expected_ms=0, weight_n=1., stop=stop, **scoring)
     metrics.update(wall_seconds=round(monotonic()-start, 3), stop=stop,
-                   **ledger.totals(row["id"]))
+                   **ledger.totals(robot_account))
+    if human_policy is not None:
+        metrics["human_accounting_mock"] = ledger.totals(row["human_account_id"])
     score.update(official_ranking_eligible=False, perception_backend=args.backend)
     if biomechanics is not None and telemetry is not None:
         telemetry["biomechanics"] = trace.biomechanics_document(
@@ -410,9 +438,11 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, bio
 
 
 def _read_episode(path, row, frozen, ledger, *, resolved=None, scoring_version="c3_v1"):
+    robot_account = row.get("robot_account_id", row["id"])
+    human_account = ledger.totals(row["human_account_id"]) if "human_account_id" in row else None
     cp = path / "checkpoint.json"
     if not cp.exists():
-        if path.exists() or ledger.totals(row["id"])["submissions"]:
+        if path.exists() or ledger.totals(robot_account)["submissions"] or (human_account and human_account["submissions"]):
             raise BudgetStop(f"Missing checkpoint for existing episode {row['id']}")
         return None
     saved = _load(cp)
@@ -425,10 +455,10 @@ def _read_episode(path, row, frozen, ledger, *, resolved=None, scoring_version="
             or (phase == "executed" and not turns)
             or (type(pending) is not dict if phase == "accepted" else pending is not None)):
         raise ValueError("Invalid episode checkpoint state")
-    account = ledger.totals(row["id"])
+    account = ledger.totals(robot_account)
     if resolved is not None:
         accepted = turns + ([pending] if pending is not None else [])
-        submissions = ledger.requests(row["id"])
+        submissions = ledger.requests(robot_account)
         if any(key[2] > len(turns) for key in submissions):
             raise BudgetStop(f"Budget ledger exceeds checkpoint progress for {row['id']}")
         confirmed = {key[2] for key, entry in submissions.items() if entry["event"] == "confirm"}
@@ -436,12 +466,14 @@ def _read_episode(path, row, frozen, ledger, *, resolved=None, scoring_version="
                for i, turn in enumerate(accepted)):
             raise BudgetStop(f"Budget ledger does not cover accepted calls for {row['id']}")
         if phase in ("accepted", "executed"):
-            through_checkpoint = ledger.totals(row["id"], before_decision=len(accepted))
+            through_checkpoint = ledger.totals(robot_account, before_decision=len(accepted))
             if any(packed(saved["metrics"].get(k)) != packed(v) for k, v in through_checkpoint.items()):
                 raise BudgetStop(f"Budget ledger differs from accepted checkpoint for {row['id']}")
     if phase == "completed":
         if any(packed(saved["metrics"].get(k)) != packed(v) for k, v in account.items()):
             raise BudgetStop(f"Budget ledger differs from completed checkpoint for {row['id']}")
+        if human_account is not None and saved["metrics"].get("human_accounting_mock") != human_account:
+            raise BudgetStop(f"Human accounting differs from completed checkpoint for {row['id']}")
         files = ("public_transcript.json", "private_telemetry.json", "score.json")
         if any(_artifact_hash(path / file) != saved["artifacts"][file] for file in files):
             raise ValueError("Completed episode evidence hash mismatch")
@@ -449,13 +481,15 @@ def _read_episode(path, row, frozen, ledger, *, resolved=None, scoring_version="
         if score.get("scoring_version", "c3_v1") != scoring_version:
             raise ValueError("Completed episode scoring version mismatch")
         return score, saved["metrics"]
-    if resolved is None and not account["submissions"]:
+    if resolved is None and not account["submissions"] and not (human_account and human_account["submissions"]):
         return None
     # Paid episodes recover at their boundaries. An interrupted episode is
     # excluded and kept with its accepted/executed history and billing evidence.
     score = score_episode([], [], expected_ms=0, weight_n=1., stop="interrupted", scoring_version=scoring_version)
     score.update(official_ranking_eligible=False, interrupted_checkpoint=phase, pending_tool=pending)
     metrics = dict(saved["metrics"], stop="interrupted", **account)
+    if human_account is not None:
+        metrics["human_accounting_mock"] = human_account
     _finish_episode(path, row, frozen, saved["turns"], None, score, metrics)
     return score, metrics
 
@@ -500,6 +534,9 @@ def _summary(output, manifest, results, totals, halt):
                   batch_valid=not manifest.get("confirmed_leak", False),
                   anti_leak_verified=False, official_ranking_eligible=False,
                   quote_micro=manifest["quote_micro"])
+    human = manifest.get("human_actor", {})
+    if human.get("mode") == "live":
+        report.update(budget_kind="offline_mock", paid_provider_calls=0)
     if not report["batch_valid"]:
         report.update(mean_score=None, valid=0)
         for row in rows:
@@ -514,6 +551,8 @@ def _summary(output, manifest, results, totals, halt):
              "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     if "biomechanics" in manifest:
         lines[3:3] = [f"Private biomechanics selection `{manifest['biomechanics']['backend']}`."]
+    if human.get("mode") == "live":
+        lines[3:3] = ["All ledger costs are simulated. Paid provider calls 0."]
     for row in rows:
         lines.append("| {model} | {scenario} | {completed} / {planned} | {valid} | {mean_score} | "
                      "{strict_success} | {safety_stops} | {count} | {tool_calls} | {vision_calls} | "
@@ -527,7 +566,13 @@ def _summary(output, manifest, results, totals, halt):
 def run_campaign(args, models, prices, budget, *, agent_factory=None, transport_factory=_live_transport):
     _verify_prices(models, prices)
     output = args.output_dir
-    matrix = matched_matrix(list(models), args.scenarios, args.seeds)
+    human_mode = getattr(args, "human_mode", "legacy")
+    valid_scenarios = SCENARIOS if human_mode == "legacy" else V2_SCENARIOS
+    if human_mode not in MODES or any(name not in valid_scenarios for name in args.scenarios):
+        raise ValueError("Human mode and scenario selection mismatch")
+    if human_mode == "live" and args.backend != "ci_mock":
+        raise ValueError("M3b live human validation requires the offline mock backend")
+    matrix = matched_matrix(list(models), args.scenarios, args.seeds, human_mode=human_mode)
     quoted = quote((row["model"] for row in matrix), prices,
                    budget["episode_input_tokens"], budget["episode_output_tokens"])
     paid = args.mode == "eval" and args.backend == "c2c_gpu"
@@ -539,12 +584,34 @@ def run_campaign(args, models, prices, budget, *, agent_factory=None, transport_
     campaign_cap = authorized_cap - (receipt["spend_micro"] if receipt else 0)
     if paid and quoted > campaign_cap:
         raise ValueError("Matrix plus preflight spend exceeds the configured cap")
+    role_config = {}
+    if human_mode == "live":
+        human = human_profile()
+        if human.tier in prices and prices[human.tier] != human.price:
+            raise ValueError("Configured robot and human tariffs disagree for the same tier")
+        prices = dict(prices, **{human.tier: human.price})
+        robot = RoleLimit(campaign_cap, (budget["episode_input_tokens"], budget["episode_output_tokens"]),
+                          (budget["decision_input_tokens"], budget["decision_output_tokens"]), retries=True)
+        bindings = {}
+        for row in matrix:
+            bindings[row["robot_account_id"]] = (row["model"], row["model"])
+            bindings[row["human_account_id"]] = (human.tier, human.mock_snapshot)
+        role_config = dict(roles=dict(robot=robot, human=human.role), bindings=bindings)
+        quoted += len(matrix) * human.price.cost(*human.role.episode_tokens)
     manifest = dict(schema="hri.c3.run.v1", mode=args.mode, backend=args.backend, sources=_frozen_sources(),
                     models={name: asdict(profile) for name, profile in models.items()},
                     scenarios=args.scenarios, matrix=matrix, ceiling_micro=authorized_cap, quote_micro=quoted,
                     budget=budget, vision=vision_params, preflight_sha256=_digest(receipt) if receipt else None,
                     provider=receipt["models"] if receipt else None,
                     anti_leak_verified=False, official_ranking_eligible=False)
+    if human_mode != "legacy":
+        manifest["human_actor"] = dict(mode=human_mode, profile_sha256=_artifact_hash(HUMAN_PROFILE),
+                                       anatomy_sha256=_artifact_hash(POSTURES))
+        if human_mode == "frozen":
+            manifest["human_actor"]["scripts_sha256"] = _artifact_hash(HUMAN_SCRIPTS)
+        else:
+            manifest["human_actor"].update(transport="offline_mock", tariff=asdict(human.price),
+                                           limits=human.role.document(), snapshot=human.mock_snapshot)
     scoring_version = getattr(args, "scoring_version", "c3_v1")
     if scoring_version == "c3_v2":
         from c3_safety_physics import PROFILE
@@ -585,11 +652,16 @@ def run_campaign(args, models, prices, budget, *, agent_factory=None, transport_
         episode_bytes = MAX_TELEMETRY_BYTES + (128 * 1024**2 if biomechanics is not None else 0)
         if available < len(matrix)*episode_bytes + 256*1024**2:
             raise ValueError("Insufficient disk space for bounded evaluation output")
-    ledger = _new_ledger(output, frozen, prices, campaign_cap if paid else 0, budget, resume=args.resume)
+    if role_config:
+        ledger = _new_ledger(output, frozen, prices, campaign_cap, budget, resume=args.resume, **role_config)
+    else:
+        ledger = _new_ledger(output, frozen, prices, campaign_cap if paid else 0, budget, resume=args.resume)
     episodes = output / "episodes"
     if args.resume:
         planned = {row["id"]: row["model"] for row in matrix}
-        if any(not paid or planned.get(key[0]) != key[1] for key in ledger.requests()):
+        allowed = {episode: tier for episode, (tier, _) in role_config["bindings"].items()} if role_config else (
+            planned if paid else {})
+        if any(allowed.get(key[0]) != key[1] for key in ledger.requests()):
             raise BudgetStop("Budget ledger contains submissions outside the frozen campaign")
         if episodes.exists() and any(path.name not in planned for path in episodes.iterdir()):
             raise ValueError("Episode directory differs from frozen campaign")
@@ -638,10 +710,20 @@ def run_campaign(args, models, prices, budget, *, agent_factory=None, transport_
                               chat_fallback=False)
             agent = OpenAIC3Agent(profile, transport, ledger, row["id"], circuit=circuit,
                                   resolved=compatible["resolved"])
+        elif human_mode != "legacy":
+            # Fixed offline robot clock exercise, shared by every scenario and model.
+            wait = ("wait_for_contact_or_release", dict(arm="right", event="timeout", timeout_s=2.))
+            agent = ScriptedC3Agent((wait,) * 13)
         else:
             agent = ScriptedC3Agent()
         # Preserve the legacy episode call when biomechanics is disabled.
         episode_kwargs = {} if biomechanics is None else {"biomechanics": biomechanics}
+        if human_mode == "live":
+            mock = MockHumanTransport((HumanAction("SHIFT_TARGET", "SHIFT_Y_POS_80"),
+                                       HumanAction("HESITATE", "DELAY_1200"),
+                                       HumanAction("HOLD_READY", .4), HumanAction("ATTEMPT_GRASP"),
+                                       HumanAction("HOLD_READY", .4), HumanAction("HOLD_READY", .4)))
+            episode_kwargs["human_policy"] = LiveHumanPolicy(mock, ledger.account(row["human_account_id"]))
         score, metrics, halt = _run_campaign_episode(episode, row, frozen, args, agent, vision, ledger,
                                                      **episode_kwargs)
         results.append(dict(episode_id=row["id"], model=name, scenario=row["spec"]["name"],
@@ -677,6 +759,7 @@ def _cli(argv):
     parser.add_argument("--preflight-report", type=Path)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--scoring-version", choices=("c3_v1", "c3_v2"), default="c3_v1")
+    parser.add_argument("--human-mode", choices=MODES, default="legacy")
     parser.add_argument("--private-m2b", action="store_true",
                         help="Record private M2b safety diagnostics alongside c3_v1 scoring.")
     parser.add_argument("--biomechanics-backend", choices=("anatomical_proxy", "ms_human_700_projection"))
@@ -688,7 +771,11 @@ def _cli(argv):
         if args.max_micro > HARD_CAP:
             raise ValueError("The hard ceiling is USD 20.50")
         names = _selection(args.models, models)
-        args.scenarios = _selection(args.scenarios, SCENARIOS)
+        scenario_choices = SCENARIOS if args.human_mode == "legacy" else V2_SCENARIOS
+        requested = args.scenarios
+        if requested is None and args.human_mode == "live":
+            requested = ["V2_STATIONARY"]
+        args.scenarios = _selection(requested, scenario_choices)
         args.seeds = list(map(int, _selection(args.seeds, tuple(map(str, SEEDS)))))
         models, prices = ({name: mapping[name] for name in names} for mapping in (models, prices))
         args.output_dir = args.output_dir.resolve()
@@ -697,6 +784,8 @@ def _cli(argv):
         args.output_dir.mkdir(parents=True, exist_ok=True)
         with exclusive(args.output_dir / "campaign.lock"):
             if args.mode == "preflight":
+                if args.human_mode != "legacy":
+                    raise ValueError("Human mode is available only for campaigns")
                 if args.resume:
                     raise ValueError("Preflight resume is unavailable")
                 if args.biomechanics_backend or args.biomechanics_profile:

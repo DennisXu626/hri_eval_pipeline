@@ -7,13 +7,16 @@ from unittest.mock import patch
 import numpy as np
 
 from c3_agents import PublicContext, packed, request_payload
-from c3_audit import assert_no_biomechanics
+from c3_audit import assert_human_payload, assert_no_biomechanics
 from c3_biomech import Biomechanics, asset_directory
+from c3_budget import BudgetLedger
 from c3_contracts import AtomicCall
 from c3_evaluate import PhysicsTrace, score_episode, solve_identity
+from c3_human_llm import HumanAction, LiveHumanPolicy, MockHumanTransport, human_profile
 from c3_mujoco import C3MuJoCo
 from c3_runner import main, model_config
 from c3_safety_physics import SafetyPhysics
+from c3_scenarios import FrozenHumanScript, HumanEvent
 from c3_tools import C3Tools, CIMockVision
 
 
@@ -53,6 +56,59 @@ class IsolationTests(unittest.TestCase):
                 np.testing.assert_array_equal(expected, actual)
             self.assertEqual(observed[-1]["biomechanics_backend"], "anatomical_proxy")
             self.assertNotIn("biomechanics", observed[0])
+
+    def _replay_v2_tick(self, biomechanics, **receiver):
+        profiles, _, _ = model_config()
+        profile = profiles["gpt-4o"]
+        with C3MuJoCo(render=False, **receiver) as env:
+            if "human_policy" in receiver:
+                # Exercise the first live decision in the same tick as trace sampling.
+                env._human_clock = (0,)
+            trace = PhysicsTrace(env, biomechanics=biomechanics)
+            env._physics_listener = trace.sample
+            self.assertIsNone(env.wait_tick())
+            self.assertEqual(len(trace.samples), 20)
+            if biomechanics:
+                self.assertIs(trace._biomech_trace.arm, env._anatomy.arm_model)
+                self.assertEqual([row.ms for row in trace._biomech_trace.rows], list(range(1, 21)))
+                evidence = trace.biomechanics_document(Biomechanics("anatomical_proxy"), 20, {})
+                self.assertEqual(evidence["biomechanics_backend"], "anatomical_proxy")
+                self.assertEqual(evidence["samples"], 20)
+            tools = C3Tools(env, CIMockVision())
+            call = AtomicCall("control", "get_robot_state", "{}")
+            context = PublicContext()
+            context.record(call, tools.dispatch(call))
+            payload = request_payload(profile, context, endpoint=profile.endpoint)
+            assert_no_biomechanics(payload)
+            human = env._human_document()
+            self.assertEqual(human["decisions"], [dict(
+                at_ms=0, action=dict(primitive="ATTEMPT_GRASP", parameter=None), fallback=None)])
+            return trace.document(20), solve_identity(env._data), packed(payload), human
+
+    def test_frozen_v2_biomechanics_samples_without_changing_robot_payload(self):
+        script = FrozenHumanScript("V2_STATIONARY", 101, (
+            HumanEvent(0, HumanAction("ATTEMPT_GRASP")),
+        ), "test-only")
+        baseline = self._replay_v2_tick(False, human_script=script)
+        self.assertEqual(self._replay_v2_tick(True, human_script=script), baseline)
+
+    def test_live_v2_biomechanics_samples_without_changing_policy_payloads(self):
+        profile = human_profile()
+        with TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            results = []
+            for biomechanics in (False, True):
+                ledger = BudgetLedger(Path(folder) / f"budget-{biomechanics}.jsonl", run_id="biomech-isolation",
+                                      prices={profile.tier: profile.price},
+                                      roles={"robot": profile.role, "human": profile.role},
+                                      bindings={"e01-human": (profile.tier, profile.mock_snapshot)})
+                transport = MockHumanTransport((HumanAction("ATTEMPT_GRASP"),))
+                policy = LiveHumanPolicy(transport, ledger.account("e01-human"))
+                outcome = self._replay_v2_tick(biomechanics, human_policy=policy)
+                self.assertEqual(len(transport.requests), 1)
+                payload = transport.requests[0]
+                assert_human_payload(payload, profile.mock_snapshot)
+                results.append((outcome, packed(payload)))
+        self.assertEqual(results[0], results[1])
 
     def test_opt_in_backend_is_frozen_in_resume_and_default_manifest_stays_v1(self):
         root = Path(__file__).resolve().parents[1]

@@ -1,6 +1,7 @@
 """Durable integer microdollar reservations. This module never handles payloads."""
 
 from contextlib import contextmanager
+from collections import defaultdict
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import json
@@ -66,10 +67,42 @@ def _identifier(value):
     return type(value) is str and re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", value) is not None
 
 
+def _unique_fields(pairs):
+    row = dict(pairs)
+    if len(row) != len(pairs):
+        raise ValueError("Duplicate ledger field")
+    return row
+
+
+class _Accounting:
+    """Prefix totals for the common live/replay reservation check."""
+
+    def __init__(self):
+        self.active = None
+        self.cost = self.retries = 0
+        self.models = {}
+        self.roles = defaultdict(int)
+        self.episodes = defaultdict(lambda: [0, 0, 0])
+        self.decisions = defaultdict(lambda: [0, 0, 0])
+
+    def record(self, key, row, prior):
+        episode, model, decision, _ = key
+        self.models[episode] = model
+        delta = [row[field] - (prior[field] if prior is not None else 0)
+                 for field in ("inputs", "outputs", "cost_micro")]
+        for totals in (self.episodes[episode], self.decisions[episode, decision]):
+            for index, amount in enumerate(delta):
+                totals[index] += amount
+        self.cost += delta[2]
+        self.roles[episode.rpartition("-")[2]] += delta[2]
+        self.retries += prior is None and row["retry"]
+        self.active = key if row["event"] in ("reserve", "uncertain", "overrun") else None
+
+
 class BudgetLedger:
     def __init__(self, path, *, run_id, prices, ceiling=HARD_CAP, episode_inputs=64_000,
                  episode_outputs=8_000, decision_inputs=16_384, decision_outputs=1_024,
-                 retry_limit=0, require_existing=False):
+                 retry_limit=0, require_existing=False, roles=None, bindings=None):
         if (not _identifier(run_id) or type(ceiling) is not int or not 0 <= ceiling <= HARD_CAP
                 or any(not _identifier(name) for name in prices)
                 or any(type(n) is not int or n <= 0 for n in
@@ -87,6 +120,34 @@ class BudgetLedger:
                                    for name, p in prices.items()},
                            episode_limits=list(self.episode_limits),
                            decision_limits=list(self.decision_limits), retry_limit=retry_limit)
+        self.roles = {} if roles is None else dict(roles)
+        self.bindings = {} if bindings is None else dict(bindings)
+        if roles is not None:
+            self._bind_roles()
+        elif self.bindings:
+            raise ValueError("Role bindings require role limits")
+        self._open(require_existing)
+
+    def _bind_roles(self):
+        if (set(self.roles) != {"robot", "human"}
+                or any(not isinstance(cap, RoleLimit) or not cap.valid() for cap in self.roles.values())
+                or any(not _identifier(episode) or self._role(episode) not in self.roles
+                       or type(binding) is not tuple or len(binding) != 2
+                       or binding[0] not in self.prices or not _identifier(binding[1])
+                       for episode, binding in self.bindings.items())):
+            raise ValueError("Invalid role budget configuration")
+        self.header["role_limits"] = {role: cap.document() for role, cap in self.roles.items()}
+        self.header["bindings"] = {episode: list(binding) for episode, binding in self.bindings.items()}
+
+    @staticmethod
+    def _role(episode):
+        return episode.rpartition("-")[2]
+
+    def account(self, episode):
+        model, snapshot = self.bindings[episode]
+        return RoleAccount(self, episode, model, snapshot)
+
+    def _open(self, require_existing):
         with exclusive(self.lock):
             if not self.path.exists() and not require_existing:
                 self._append(self.header)
@@ -99,7 +160,7 @@ class BudgetLedger:
             stream.flush()
             os.fsync(stream.fileno())
 
-    def _read(self):
+    def _read(self, *, with_accounting=False):
         try:
             raw = self.path.read_bytes()
         except FileNotFoundError:
@@ -111,13 +172,16 @@ class BudgetLedger:
         try:
             if not raw.endswith(b"\n"):
                 raise ValueError
-            header, *entries = [json.loads(line) for line in raw.splitlines()]
+            header, *entries = [json.loads(line, object_pairs_hook=_unique_fields) for line in raw.splitlines()]
             if json.dumps(header, sort_keys=True) != json.dumps(self.header, sort_keys=True):
                 raise ValueError
             requests = {}
-            active = None
-            accounted = 0
+            accounting = _Accounting()
             for row in entries:
+                if (type(row) is not dict or type(row.get("request")) is not list
+                        or row.keys() - {"response_sha256"} !=
+                        {"request", "inputs", "outputs", "cost_micro", "event", "retry", "run_id"}):
+                    raise ValueError
                 episode, model, decision, attempt = key = tuple(row["request"])
                 inputs, outputs, amount = row["inputs"], row["outputs"], row["cost_micro"]
                 event, retry = row["event"], row["retry"]
@@ -129,18 +193,13 @@ class BudgetLedger:
                         or ("response_sha256" in row and not re.fullmatch(r"[0-9a-f]{64}", row["response_sha256"]))):
                     raise ValueError
                 if event == "reserve":
-                    if (active is not None or key in requests or not inputs or not outputs
-                            or retry != (attempt > 1)
-                            or (retry and (episode, model, decision, attempt - 1) not in requests)
-                            or inputs > min(self.episode_limits[0], self.decision_limits[0])
-                            or outputs > min(self.episode_limits[1], self.decision_limits[1])
-                            or "response_sha256" in row or accounted + amount > self.ceiling):
+                    if not inputs or not outputs or "response_sha256" in row:
                         raise ValueError
-                    active = key
-                    accounted += amount
+                    self._check_reservation(requests, accounting, key, inputs, outputs, amount, retry)
+                    prior = None
                 else:
                     prior = requests[key]
-                    if active != key or prior["event"] != "reserve" or retry != prior["retry"]:
+                    if accounting.active != key or prior["event"] != "reserve" or retry != prior["retry"]:
                         raise ValueError
                     if event in ("confirm", "overrun"):
                         if (event == "overrun") != (inputs > prior["inputs"] or outputs > prior["outputs"]):
@@ -151,11 +210,9 @@ class BudgetLedger:
                     elif (event not in ("uncertain", "conservative")
                           or (inputs, outputs) != (prior["inputs"], prior["outputs"])):
                         raise ValueError
-                    accounted += amount - prior["cost_micro"]
-                    if event not in ("uncertain", "overrun"):
-                        active = None
                 requests[key] = row
-            return requests
+                accounting.record(key, row, prior)
+            return (requests, accounting) if with_accounting else requests
         except (ValueError, KeyError, TypeError, RecursionError, BudgetStop):
             raise BudgetStop("Invalid budget_ledger.jsonl or changed budget configuration") from None
 
@@ -181,33 +238,49 @@ class BudgetLedger:
         key = episode, model, decision, attempt
         amount = self.prices[model].cost(inputs, outputs)
         with exclusive(self.lock):
-            self._check_reservation(self._read(), key, inputs, outputs, amount, retry)
+            requests, accounting = self._read(with_accounting=True)
+            self._check_reservation(requests, accounting, key, inputs, outputs, amount, retry)
             self._append(dict(run_id=self.run_id, event="reserve", request=key,
                               inputs=inputs, outputs=outputs, cost_micro=amount, retry=retry))
         return key
 
-    def _check_reservation(self, requests, key, inputs, outputs, amount, retry):
+    def _check_reservation(self, requests, accounting, key, inputs, outputs, amount, retry):
         episode, model, decision, attempt = key
-        if any(r["event"] in ("reserve", "uncertain", "overrun") for r in requests.values()):
+        if self.roles:
+            role = self._role(episode)
+            binding = self.bindings.get(episode)
+            if binding is None or binding[0] != model:
+                raise BudgetStop("Submission differs from role binding")
+            cap = self.roles[role]
+            if (cap.decisions is not None and decision >= cap.decisions) or (retry and not cap.retries):
+                raise BudgetStop("Role decision or retry ceiling reached")
+            if accounting.roles[role] + amount > cap.ceiling:
+                raise BudgetStop("Role cost ceiling reached")
+        if accounting.active is not None:
             raise BudgetStop("Campaign paused with unresolved or over-limit provider usage")
         if key in requests:
             raise BudgetStop("Provider submission already recorded")
         if retry != (attempt > 1) or (retry and (episode, model, decision, attempt - 1) not in requests):
             raise BudgetStop("Invalid provider attempt sequence")
-        if retry and sum(r["retry"] for r in requests.values()) >= self.retry_limit:
+        if retry and accounting.retries >= self.retry_limit:
             raise BudgetStop("Campaign retry allowance exhausted")
-        episode_rows = [r for k, r in requests.items() if k[0] == episode]
-        if any(r["request"][1] != model for r in episode_rows):
+        if accounting.models.get(episode, model) != model:
             raise BudgetStop("Episode model mismatch")
-        decision_rows = [r for r in episode_rows if r["request"][2] == decision]
-        for rows, limits in ((episode_rows, self.episode_limits), (decision_rows, self.decision_limits)):
-            if any(sum(r[field] for r in rows) + bound > limit for field, bound, limit in
-                   zip(("inputs", "outputs"), (inputs, outputs), limits)):
+        episode_limits, decision_limits = self._token_limits(episode)
+        for totals, limits in ((accounting.episodes[episode], episode_limits),
+                               (accounting.decisions[episode, decision], decision_limits)):
+            if totals[0] + inputs > limits[0] or totals[1] + outputs > limits[1]:
                 raise BudgetStop("Decision or episode token ceiling reached")
-            if sum(r["cost_micro"] for r in rows) + amount > self.prices[model].cost(*limits):
+            if totals[2] + amount > self.prices[model].cost(*limits):
                 raise BudgetStop("Decision or episode cost ceiling reached")
-        if sum(r["cost_micro"] for r in requests.values()) + amount > self.ceiling:
+        if accounting.cost + amount > self.ceiling:
             raise BudgetStop("Hard campaign ceiling reached")
+
+    def _token_limits(self, episode):
+        if self.roles:
+            cap = self.roles[self._role(episode)]
+            return cap.episode_tokens, cap.decision_tokens
+        return self.episode_limits, self.decision_limits
 
     def reconcile(self, key, *, usage=None, unbilled=False, worst_case=False, response_digest=None):
         if response_digest is not None and not re.fullmatch(r"[0-9a-f]{64}", response_digest):
@@ -233,4 +306,45 @@ class BudgetLedger:
             if row["event"] == "overrun":
                 raise BudgetStop("Provider usage exceeded its reservation")
             return row["event"]
+
+
+@dataclass(frozen=True)
+class RoleLimit:
+    ceiling: int
+    episode_tokens: tuple[int, int]
+    decision_tokens: tuple[int, int]
+    decisions: int | None = None
+    retries: bool = False
+
+    def valid(self):
+        return (type(self.ceiling) is int and 0 <= self.ceiling <= HARD_CAP
+                and all(type(pair) is tuple and len(pair) == 2
+                        and all(type(n) is int and n > 0 for n in pair)
+                        for pair in (self.episode_tokens, self.decision_tokens))
+                and (self.decisions is None or type(self.decisions) is int and self.decisions > 0)
+                and type(self.retries) is bool)
+
+    def document(self):
+        return dict(ceiling=self.ceiling, episode_tokens=list(self.episode_tokens),
+                    decision_tokens=list(self.decision_tokens), decisions=self.decisions, retries=self.retries)
+
+
+class RoleAccount:
+    """Write capability for a single bound episode, with no campaign queries."""
+
+    __slots__ = ("__ledger", "__episode", "__model", "__snapshot")
+
+    def __init__(self, ledger, episode, model, snapshot):
+        self.__ledger, self.__episode, self.__model = ledger, episode, model
+        self.__snapshot = snapshot
+
+    @property
+    def snapshot(self):
+        return self.__snapshot
+
+    def reserve(self, decision, inputs, outputs):
+        self.__ledger.reserve(self.__episode, self.__model, decision, 1, inputs, outputs)
+
+    def reconcile(self, decision, **kwargs):
+        return self.__ledger.reconcile((self.__episode, self.__model, decision, 1), **kwargs)
 

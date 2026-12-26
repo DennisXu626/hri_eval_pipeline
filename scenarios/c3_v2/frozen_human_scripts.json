@@ -1,0 +1,227 @@
+[
+  {
+    "schema": "hri.human_script.v1",
+    "scenario": "V2_STATIONARY",
+    "seed": 101,
+    "events": [
+      {
+        "at_ms": 18000,
+        "primitive": "ATTEMPT_GRASP"
+      }
+    ]
+  },
+  {
+    "schema": "hri.human_script.v1",
+    "scenario": "V2_STATIONARY",
+    "seed": 102,
+    "events": [
+      {
+        "at_ms": 18000,
+        "primitive": "ATTEMPT_GRASP"
+      }
+    ]
+  },
+  {
+    "schema": "hri.human_script.v1",
+    "scenario": "V2_STATIONARY",
+    "seed": 103,
+    "events": [
+      {
+        "at_ms": 18000,
+        "primitive": "ATTEMPT_GRASP"
+      }
+    ]
+  },
+  {
+    "schema": "hri.human_script.v1",
+    "scenario": "V2_SHIFT",
+    "seed": 101,
+    "events": [
+      {
+        "at_ms": 12000,
+        "primitive": "SHIFT_TARGET",
+        "parameter": "SHIFT_Y_POS_80"
+      },
+      {
+        "at_ms": 18000,
+        "primitive": "ATTEMPT_GRASP"
+      }
+    ]
+  },
+  {
+    "schema": "hri.human_script.v1",
+    "scenario": "V2_SHIFT",
+    "seed": 102,
+    "events": [
+      {
+        "at_ms": 12000,
+        "primitive": "SHIFT_TARGET",
+        "parameter": "SHIFT_Y_NEG_80"
+      },
+      {
+        "at_ms": 18000,
+        "primitive": "ATTEMPT_GRASP"
+      }
+    ]
+  },
+  {
+    "schema": "hri.human_script.v1",
+    "scenario": "V2_SHIFT",
+    "seed": 103,
+    "events": [
+      {
+        "at_ms": 12000,
+        "primitive": "SHIFT_TARGET",
+        "parameter": "SHIFT_YZ_60_40"
+      },
+      {
+        "at_ms": 18000,
+        "primitive": "ATTEMPT_GRASP"
+      }
+    ]
+  },
+  {
+    "schema": "hri.human_script.v1",
+    "scenario": "V2_DELAY",
+    "seed": 101,
+    "events": [
+      {
+        "at_ms": 18000,
+        "primitive": "HESITATE",
+        "parameter": "DELAY_400"
+      },
+      {
+        "at_ms": 18400,
+        "primitive": "ATTEMPT_GRASP"
+      }
+    ]
+  },
+  {
+    "schema": "hri.human_script.v1",
+    "scenario": "V2_DELAY",
+    "seed": 102,
+    "events": [
+      {
+        "at_ms": 18000,
+        "primitive": "HESITATE",
+        "parameter": "DELAY_1200"
+      },
+      {
+        "at_ms": 19200,
+        "primitive": "ATTEMPT_GRASP"
+      }
+    ]
+  },
+  {
+    "schema": "hri.human_script.v1",
+    "scenario": "V2_DELAY",
+    "seed": 103,
+    "events": [
+      {
+        "at_ms": 18000,
+        "primitive": "HESITATE",
+        "parameter": "DELAY_2000"
+      },
+      {
+        "at_ms": 20000,
+        "primitive": "ATTEMPT_GRASP"
+      }
+    ]
+  },
+  {
+    "schema": "hri.human_script.v1",
+    "scenario": "V2_AWKWARD",
+    "seed": 101,
+    "events": [
+      {
+        "at_ms": 14000,
+        "primitive": "AWKWARD_POSTURE",
+        "parameter": "WRIST_FLEX_10"
+      },
+      {
+        "at_ms": 18000,
+        "primitive": "ATTEMPT_GRASP"
+      }
+    ]
+  },
+  {
+    "schema": "hri.human_script.v1",
+    "scenario": "V2_AWKWARD",
+    "seed": 102,
+    "events": [
+      {
+        "at_ms": 14000,
+        "primitive": "AWKWARD_POSTURE",
+        "parameter": "REDUCE_ROLL_15"
+      },
+      {
+        "at_ms": 18000,
+        "primitive": "ATTEMPT_GRASP"
+      }
+    ]
+  },
+  {
+    "schema": "hri.human_script.v1",
+    "scenario": "V2_AWKWARD",
+    "seed": 103,
+    "events": [
+      {
+        "at_ms": 14000,
+        "primitive": "AWKWARD_POSTURE",
+        "parameter": "REDUCE_AXIAL_10"
+      },
+      {
+        "at_ms": 18000,
+        "primitive": "ATTEMPT_GRASP"
+      }
+    ]
+  },
+  {
+    "schema": "hri.human_script.v1",
+    "scenario": "V2_WITHDRAW",
+    "seed": 101,
+    "events": [
+      {
+        "at_ms": 18000,
+        "primitive": "ATTEMPT_GRASP"
+      },
+      {
+        "at_ms": 19000,
+        "primitive": "PAIN_WITHDRAW",
+        "parameter": "RETREAT_40"
+      }
+    ]
+  },
+  {
+    "schema": "hri.human_script.v1",
+    "scenario": "V2_WITHDRAW",
+    "seed": 102,
+    "events": [
+      {
+        "at_ms": 18000,
+        "primitive": "ATTEMPT_GRASP"
+      },
+      {
+        "at_ms": 19000,
+        "primitive": "PAIN_WITHDRAW",
+        "parameter": "RETREAT_60_UP_20"
+      }
+    ]
+  },
+  {
+    "schema": "hri.human_script.v1",
+    "scenario": "V2_WITHDRAW",
+    "seed": 103,
+    "events": [
+      {
+        "at_ms": 18000,
+        "primitive": "ATTEMPT_GRASP"
+      },
+      {
+        "at_ms": 19000,
+        "primitive": "PAIN_WITHDRAW",
+        "parameter": "RETREAT_40"
+      }
+    ]
+  }
+]

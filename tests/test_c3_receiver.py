@@ -13,7 +13,9 @@ from scipy.spatial.transform import Rotation
 import c3b_live_validate as live
 from c2_worker import Engine, GroundedSAM2, stereo_sgbm
 from c3_mujoco import CONTROL_S, C3MuJoCo, ReceiverPlan
-from c3_receiver import OPEN, SLOT
+from c3_human_llm import HumanAction
+from c3_receiver import OPEN, SLOT, AnatomicalReceiverV2, Receiver
+from c3_scenarios import make_platform, scenario_spec
 from c3_tools import C3Tools
 from c3_vision_client import VisionClient
 from c3_vision_server import Service, VisionServer
@@ -230,6 +232,19 @@ class ReceiverTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.client, cls.service = cls.enterClassContext(controlled())
+
+    def test_v2_actuation_is_separate_from_v1_decisions(self):
+        with (make_platform(scenario_spec("V2_STATIONARY", 101), render=False) as v2,
+              C3MuJoCo(render=False) as v1):
+            self.assertIsInstance(v1._receiver, Receiver)
+            self.assertIsInstance(v2._receiver, AnatomicalReceiverV2)
+            self.assertEqual(v1._receiver.stage, "waiting")
+            actor = v2._receiver
+            np.testing.assert_array_equal(v1._data.mocap_pos, v2._data.mocap_pos)
+            actor.command(HumanAction("ATTEMPT_GRASP"), 0.)
+            self.assertEqual(actor.stage, "CLOSING")
+            self.assertEqual(v1._receiver.stage, "waiting")
+            np.testing.assert_array_equal(v1._receiver.x, OPEN)
 
     def test_pinch_retry_with_full_sweep_and_withdrawal(self):
         result, log = replay(self.client, self.service, "pinch_retry", index=2)

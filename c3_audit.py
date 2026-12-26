@@ -17,6 +17,7 @@ from c3_agents import ModelProfile, PublicContext, request_payload
 from c3_contracts import AtomicCall, HumanHandResult, Pose
 from c3_mujoco import C3MuJoCo, CALIBRATION
 from c3_receiver import AnatomicalArm
+from c3_human_llm import HumanDecisionView, human_request
 from c3_robot import C3HandController, W01_LOOKUP_TABLES, W01_SOFT_LIMITS
 from c3_runner import _log_value
 from c3_tools import C3Tools, CIMockVision
@@ -67,6 +68,10 @@ fingertip_disagreement_p95_m orientation_disagreement_p95_deg independent_coordi
 unmapped_contact_frames_full_and_coarse contact_onset_delta_ms contact_impulse_delta_ns""".split())
 BIOMECH_JSON_KEY = re.compile(r'"(' + "|".join(sorted(BIOMECH_FIELDS)) + r')"\s*:')
 BIOMECH_IMPORTERS = {"c3_evaluate", "c3_runner", "c3_audit"}
+HUMAN_PRIVATE = set("""c3_human_llm human_actor human_mode human_policy human_accounting_mock human_account_id
+_human_script _human_policy _human_clock _own_contact human_script_sha256 future_human_events
+actor_state own_posture own_contact_state remaining_perturbations available_actions script_sha256 reflexes""".split())
+HUMAN_ONLY_IMPORTS = {"dataclasses", "hashlib", "json", "math", "pathlib", "tomllib", "typing", "c3_budget"}
 IMPORTS = PUBLIC | set("""ast base64 collections dataclasses functools hashlib http.client http.server io json
 math numpy pathlib PIL re secrets time typing types argparse scipy.spatial.transform hardware_contracts
 perception perception_assets""".split())
@@ -107,6 +112,10 @@ def inspect_source(name, text):
                     check(name in SAFETY_IMPORTERS)
                 if module.split(".")[0] == "c3_biomech":
                     check(name in BIOMECH_IMPORTERS)
+                if name == "c3_human_llm":
+                    check(module in HUMAN_ONLY_IMPORTS)
+                if module == "c3_human_llm":
+                    check(not public)
                 if public and module == "hri_benchmark.hand_control":
                     check(all(a.name in {"ROOT", "SUFFIXES", "W01Controller"} for a in node.names))
                 if public and module == "mujoco_sensors":
@@ -126,6 +135,7 @@ def inspect_source(name, text):
                 continue  # Hash the reused credential implementation into the frozen protocol.
             check(not set(value.split(".")) & LEGACY)
             if public:
+                check(value not in HUMAN_PRIVATE)
                 check(value not in SAFETY_PRIVATE)
                 check(value not in BIOMECH_FIELDS and "biomech" not in value.lower())
                 if value == "contact" and isinstance(node, ast.Constant) and name in ("c3_contracts", "c3_tools"):
@@ -142,7 +152,7 @@ def inspect_source(name, text):
 def static_checks(root=ROOT):
     files = {f.stem: f for f in root.glob("c3_*.py")}
     require(set(files) == PUBLIC | {"c3_mujoco", "c3_receiver", "c3_runner", "c3_audit",
-                                   "c3_scenarios", "c3_evaluate", "c3_safety_physics", "c3_biomech"},
+                                   "c3_scenarios", "c3_evaluate", "c3_safety_physics", "c3_biomech", "c3_human_llm"},
             "Unreviewed module graph")
     for name, path in files.items():
         inspect_source(name, path.read_text(encoding="utf8"))
@@ -180,7 +190,56 @@ def _assert_excluded_fields(payload, excluded, label, *, json_key=None):
 def assert_public_payload(payload):
     """Check provider inputs and tool results, including embedded JSON."""
     assert_no_biomechanics(payload)
-    _assert_excluded_fields(payload, PRIVATE | SAFETY_PRIVATE, "Private")
+    _assert_excluded_fields(payload, PRIVATE | SAFETY_PRIVATE | HUMAN_PRIVATE, "Private")
+
+
+def assert_human_payload(payload, snapshot):
+    """Check the complete wire envelope and revalidate its closed observation vocabulary."""
+    try:
+        message, = payload["input"]
+        actor = json.loads(message["content"])
+        actor["posture"] = actor.pop("own_posture")
+        if type(actor["available_actions"]) is not list:
+            raise ValueError
+        actor["available_actions"] = tuple(actor["available_actions"])
+        expected = human_request(HumanDecisionView(**actor), snapshot)
+    except (KeyError, TypeError, ValueError, RecursionError, AttributeError):
+        raise ValueError("Invalid human payload") from None
+    require(payload == expected, "Private or unexpected input in human payload")
+
+
+def human_behavioral_checks():
+    from c3_scenarios import make_platform, scenario_spec
+
+    with make_platform(scenario_spec("V2_SHIFT", 101), render=False) as env:
+        def human():
+            payload = human_request(env._receiver.view(0, 0), "offline-audit-human")
+            assert_human_payload(payload, "offline-audit-human")
+            return payload
+
+        def robot():
+            tools = C3Tools(env, CIMockVision())
+            call = AtomicCall("1", "get_robot_state", "{}")
+            result = tools.dispatch(call)
+            context = PublicContext()
+            context.record(call, result)
+            payload = [_log_value(result), request_payload(ModelProfile("offline-audit"), context)]
+            assert_public_payload(payload)
+            return encode(payload)
+
+        baseline_human, baseline_robot = human(), robot()
+        env._data.joint("fork_free").qpos[:3] += .20
+        env._data.qpos[env._sensors.qa[0]] += .01
+        env._private_telemetry = dict(physical_safety="unsafe", biomechanics="canary", robot_messages=["canary"])
+        mj.mj_forward(env._model, env._data)
+        require(baseline_human == human(), "Privileged physical or robot state reached human payload")
+        require(baseline_robot != robot(), "Robot encoder negative control was insensitive")
+        baseline_robot = robot()
+        env._human_script = None
+        env._human_policy = "private policy canary"
+        env._human_clock = (20000, 21000)
+        env._receiver.stage = "REFUSED"
+        require(baseline_robot == robot(), "Human scenario or policy reached robot payload")
 
 
 def behavioral_checks():
@@ -267,6 +326,7 @@ def behavioral_checks():
                 require(before != snapshot(), "Insensible encoder control")
         finally:
             env._renderer = None
+    human_behavioral_checks()
     return dict(canary="PASS", differential="PASS", causality="PASS")
 
 
@@ -308,6 +368,7 @@ def source_digest():
     files = [*ROOT.glob("c3*.py"), *ROOT.glob("ops/c3/*.*"), ROOT / "profiles_c3.toml",
              ROOT / "mujoco_sensors.py", ROOT / "ops/c2/verify_remote_env.py",
              ROOT / "profiles_safety_v2.toml", ROOT / "profiles_biomech.toml",
+             ROOT / "profiles_human_v2.toml", *(ROOT / "scenarios/c3_v2").glob("*.json"),
              ROOT / "assets_manifests/ms_human_700.lock.json",
              *(ROOT / f for f in ("c2_worker.py", "hardware_contracts.py", "perception.py", "perception_assets.py"))]
     controller = Path(getsourcefile(C3HandController.update))

@@ -1,6 +1,8 @@
 """Private baseline resets and receiver trigger for fixed-base C3 episodes."""
 
 from dataclasses import dataclass
+from hashlib import sha256
+import json
 from math import hypot
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -10,13 +12,53 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from c3_mujoco import C3MuJoCo, SCENE
+from c3_human_llm import HumanAction, parse_action
 from c3_receiver import ReceiverPlan
 from hardware_contracts import HEAD
 
 SCENARIOS = ("S0", "S1", "S2", "S3")
+V2_SCENARIOS = ("V2_STATIONARY", "V2_SHIFT", "V2_DELAY", "V2_AWKWARD", "V2_WITHDRAW")
 SEEDS = (101, 102, 103)
 FIXTURES = ("fixture_fork_rest_0", "fixture_fork_rest_1")
 STABLE_LIFT_MS = 100
+HUMAN_SCRIPTS = Path(__file__).parent / "scenarios/c3_v2/frozen_human_scripts.json"
+
+
+@dataclass(frozen=True, slots=True)
+class HumanEvent:
+    at_ms: int
+    action: HumanAction
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenHumanScript:
+    scenario: str
+    seed: int
+    events: tuple[HumanEvent, ...]
+    sha256: str
+
+
+def frozen_human_script(name, seed):
+    rows = json.loads(HUMAN_SCRIPTS.read_bytes())
+    if len(rows) != len(V2_SCENARIOS) * len(SEEDS) or {(r["scenario"], r["seed"]) for r in rows} != {
+            (scenario, seed_id) for scenario in V2_SCENARIOS for seed_id in SEEDS}:
+        raise ValueError("Invalid frozen human scenario matrix")
+    entry = next((r for r in rows if (name, seed) == (r["scenario"], r["seed"])), None)
+    if (entry is None or entry.keys() != {"schema", "scenario", "seed", "events"}
+            or entry["schema"] != "hri.human_script.v1"):
+        raise ValueError("Unknown frozen human scenario or seed")
+    events = []
+    for row in entry["events"]:
+        if row.keys() - {"parameter"} != {"at_ms", "primitive"}:
+            raise ValueError("Invalid frozen human event")
+        ms = row["at_ms"]
+        if type(ms) is not int or not 0 <= ms < 44000 or ms % 20 or (events and ms <= events[-1].at_ms):
+            raise ValueError("Invalid frozen human clock")
+        events.append(HumanEvent(ms, parse_action(HumanAction(row["primitive"], row.get("parameter")))))
+    if not 1 <= len(events) <= 6:
+        raise ValueError("Invalid frozen human event count")
+    digest = sha256(json.dumps(entry, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return FrozenHumanScript(name, seed, tuple(events), digest)
 
 
 @dataclass(frozen=True)
@@ -29,6 +71,8 @@ class ScenarioSpec:
 
 
 def scenario_spec(name, seed):
+    if name in V2_SCENARIOS and seed in SEEDS:
+        return ScenarioSpec(name, seed)
     if name not in SCENARIOS or seed not in SEEDS:
         raise ValueError("Unknown baseline scenario or seed")
     index = SEEDS.index(seed)
@@ -64,8 +108,14 @@ def transformed_scene(scene, spec):
     return ET.tostring(world_tree, encoding="unicode")
 
 
-def make_platform(spec, *, scene=SCENE, render=True):
+def make_platform(spec, *, scene=SCENE, render=True, human_policy=None):
     xml = transformed_scene(Path(scene).read_bytes(), spec)
+    if spec.name in V2_SCENARIOS:
+        script = frozen_human_script(spec.name, spec.seed) if human_policy is None else None
+        return C3MuJoCo(scene, seed=spec.seed, render=render, scene_xml=xml,
+                        human_script=script, human_policy=human_policy)
+    if human_policy is not None:
+        raise ValueError("Independent human policies require a v2 scenario")
     return C3MuJoCo(scene, seed=spec.seed, render=render, receiver_plan=spec.receiver, scene_xml=xml)
 
 

@@ -9,7 +9,8 @@ import numpy as np
 from c3_robot import C3HandController
 
 from c3_contracts import RobotCapabilities
-from c3_receiver import Receiver, ReceiverPlan
+from c3_human_llm import CONTACT_STATES, HumanPolicy, human_profile
+from c3_receiver import AnatomicalActuation, AnatomicalReceiverV2, Receiver, ReceiverPlan, anatomy_signature
 from c3_robot import RobotKinematics
 from hardware_contracts import HANDS, HEAD, HEIGHT, JOINTS, SIDES, WIDTH, HardwareObservation
 from mujoco_sensors import PadSampler, RobotSensors, overlay_xml, render_view
@@ -28,14 +29,30 @@ NEUTRAL_ARM = ((-.8, .30, 0., 1., 0., 0., 0.), (-.8, -.80, -1.1, 1., 0., 0., 0.)
 _WARNINGS = (mj.mjtWarning.mjWARN_BADQACC, mj.mjtWarning.mjWARN_BADQVEL, mj.mjtWarning.mjWARN_BADQPOS)
 
 
+def own_contact_state(model, data, own, human, thresholds, wrench):
+    """Reduce the just-solved normal load to one category with no identity or direction."""
+    peak = 0.
+    for i, contact in enumerate(data.contact):
+        a, b = contact.geom
+        if (a in own and b not in human) or (b in own and a not in human):
+            mj.mj_contactForce(model, data, i, wrench)
+            peak = max(peak, wrench[0])
+    return CONTACT_STATES[sum(peak >= threshold for threshold in thresholds)]
+
+
 class C3MuJoCo:
     capabilities = RobotCapabilities()
 
-    def __init__(self, scene=SCENE, *, seed=0, render=True, receiver_plan=ReceiverPlan(), scene_xml=None):
+    def __init__(self, scene=SCENE, *, seed=0, render=True, receiver_plan=ReceiverPlan(), scene_xml=None,
+                 human_script=None, human_policy: HumanPolicy | None = None):
         self.sensor_listener = None
         self._physics_listener = None
         self._safety_listener = None
         self._receiver_plan = receiver_plan
+        if human_script is not None and human_policy is not None:
+            raise ValueError("Choose either a frozen script or a live human policy")
+        self._human_script, self._human_policy = human_script, human_policy
+        self._independent_human = human_script is not None or human_policy is not None
         self._model = model = (mj.MjModel.from_xml_path(str(scene)) if scene_xml is None
                                else mj.MjModel.from_xml_string(scene_xml))
         has_head = tuple(mj.mj_name2id(model, mj.mjtObj.mjOBJ_CAMERA, name) >= 0 for name in HEAD)
@@ -75,13 +92,78 @@ class C3MuJoCo:
             data.qpos[hand.qa] = self._hand_targets[side]
             hand.command = self._hand_targets[side].copy()
         data.ctrl[self._sensors.aids] = data.qpos[self._sensors.qa]
-        self._receiver = Receiver(model, CALIBRATION, self._receiver_plan)
-        self._receiver.apply(data, self._receiver.x, 0.)
+        if self._independent_human:
+            self._reset_independent_human(model, data)
+        else:
+            self._receiver = Receiver(model, CALIBRATION, self._receiver_plan)
+            self._receiver.apply(data, self._receiver.x, 0.)
         mj.mj_forward(model, data)
         self._ticks = 0
         self._fault = False
         self._overload_steps = 0
         self._capture = None
+
+    def _reset_independent_human(self, model, data):
+        self._anatomy = AnatomicalActuation(model, CALIBRATION)
+        self._receiver = AnatomicalReceiverV2(self._anatomy, anatomy_signature(model, CALIBRATION))
+        poses = self._receiver.pose_at(0.)
+        self._anatomy.apply_poses(data, poses)
+        names = [model.body(int(body_id)).name for body_id in model.geom_bodyid]
+        self._own_geoms = frozenset(i for i, name in enumerate(names) if name.startswith("human_") and name[6:] in poses)
+        self._human_geoms = frozenset(i for i, name in enumerate(names) if name.startswith("human_"))
+        profile = human_profile()
+        self._contact_thresholds, self._human_clock = profile.contact_n, profile.decision_ms
+        self._own_contact = "NONE"
+        self._human_wrench = np.zeros(6)
+        self._human_index = 0
+        self._human_events, self._human_reflexes = [], []
+        self._human_pose_moving = False
+
+    def _human_decision(self):
+        actor = self._receiver
+        ms, index = self._ticks * SUBSTEPS, self._human_index
+        script = self._human_script
+        actor.advance(ms / 1000)
+        clock = self._human_clock if script is None else tuple(event.at_ms for event in script.events)
+        if index >= len(clock) or ms != clock[index]:
+            return
+        self._human_index += 1
+        reason = None
+        if script is None:
+            available = actor.available(ms / 1000)
+            if not available:
+                self._human_events.append(dict(at_ms=ms, action=None, fallback="unavailable"))
+                return
+            # Provider decision indices count actual submissions, not skipped clock slots.
+            decision = sum(event["action"] is not None for event in self._human_events)
+            action = self._human_policy.decide(actor.view(self._ticks, decision))
+            reason = getattr(self._human_policy, "fallback_reason", None)
+        else:
+            action = script.events[index].action
+        accepted, rejected = actor.command(action, ms / 1000)
+        self._human_events.append(dict(at_ms=ms, action=accepted, fallback=reason or rejected))
+
+    def _apply_independent_human(self, data, time_s):
+        moving = self._receiver.moving_pose(time_s)
+        if moving or self._human_pose_moving:
+            self._anatomy.apply_poses(data, self._receiver.pose_at(time_s))
+        self._human_pose_moving = moving
+
+    def _sample_human_afference(self, model, data, ms):
+        # Solved contact can drive the private protective reflex only.
+        self._own_contact = own_contact_state(model, data, self._own_geoms, self._human_geoms,
+                                              self._contact_thresholds, self._human_wrench)
+        if self._own_contact == "PAIN_TRIGGER":
+            retreat = self._receiver.withdraw(ms / 1000)
+            if retreat is not None:
+                self._human_reflexes.append(dict(at_ms=ms, action=retreat))
+
+    def _human_document(self):
+        return dict(mode="live" if self._human_script is None else "frozen",
+                    script_sha256=None if self._human_script is None else self._human_script.sha256,
+                    decisions=[dict(event, action=None if event["action"] is None else
+                                    {"primitive": event["action"].primitive, "parameter": event["action"].parameter})
+                               for event in self._human_events], reflexes=list(self._human_reflexes))
 
     @property
     def ticks(self):
@@ -135,7 +217,10 @@ class C3MuJoCo:
         overloaded = False
         aids = self._sensors.aids
         limits = np.max(np.abs(model.actuator_forcerange[aids]), axis=1)
-        self._receiver.command(model, data)
+        if self._independent_human:
+            self._human_decision()
+        else:
+            self._receiver.command(model, data)
         for i in range(SUBSTEPS):
             if arm_target is not None:
                 arm_aids = self._arm_actuators[side]
@@ -145,12 +230,17 @@ class C3MuJoCo:
                 hand.update(data, self._hand_targets[hand_side], .001,
                             contact_guard=False, return_contacts=False)
             ms = self._ticks * SUBSTEPS + i
-            self._receiver.step(data, i+1)
+            if self._independent_human:
+                self._apply_independent_human(data, ms / 1000)
+            else:
+                self._receiver.step(data, i+1)
             if self._safety_listener is not None:
                 self._safety_listener.begin_step(model, data, ms)
             mj.mj_step(model, data)
             if self._safety_listener is not None:
                 self._safety_listener.end_step(model, data, ms)
+            if self._independent_human:
+                self._sample_human_afference(model, data, ms + 1)
             if self._physics_listener is not None:
                 self._physics_listener(model, data)
             self._pads.sample(model, data, ms * .001)

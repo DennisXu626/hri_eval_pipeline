@@ -1,0 +1,18 @@
+[provider]
+# Configured tariff for offline accounting. No production snapshot is enabled.
+tier = "gpt-6.1-terra"
+mock_snapshot = "mock-terra-m3b-v1"
+input_usd_per_million = "1.25"
+output_usd_per_million = "5.00"
+
+[budget]
+campaign_usd = "0.11"
+
+[schedule]
+decision_ms = [12000, 14200, 16400, 18600, 20800, 23000]
+
+[contact]
+# Causal own-contact bands in N. Engineering thresholds for the actor, independent of evaluator limits.
+touch_n = 0.05
+compression_n = 5.0
+pain_n = 20.0

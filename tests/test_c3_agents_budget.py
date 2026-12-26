@@ -59,6 +59,23 @@ class AgentBudgetTests(unittest.TestCase):
         settings.update(kwargs)
         return BudgetLedger(self.root / "ledger.jsonl", run_id="test", prices=self.prices, **settings)
 
+    def test_legacy_replay_rejects_cumulative_retry_and_episode_bounds(self):
+        ledger = self.ledger(decision_inputs=24576, episode_inputs=30000)
+        name = "gpt-4o"
+        first = ledger.reserve("e01", name, 0, 1, 20000, 50)
+        ledger.reconcile(first, usage=(20000, 50))
+        prefix = ledger.path.read_bytes()
+        for decision, attempt, tokens in ((0, 2, 6000), (1, 1, 11000)):
+            with self.subTest(decision=decision):
+                with self.assertRaisesRegex(BudgetStop, "token ceiling"):
+                    ledger.reserve("e01", name, decision, attempt, tokens, 50, retry=attempt > 1)
+                ledger._append(dict(run_id="test", event="reserve", request=("e01", name, decision, attempt),
+                                    inputs=tokens, outputs=50, cost_micro=self.prices[name].cost(tokens, 50),
+                                    retry=attempt > 1))
+                with self.assertRaisesRegex(BudgetStop, "Invalid budget_ledger"):
+                    ledger.requests()
+                ledger.path.write_bytes(prefix)
+
     def test_closed_schemas_and_canonical_envelopes(self):
         ctx = PublicContext()
         profiles = list(self.models.values())

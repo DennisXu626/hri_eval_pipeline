@@ -1,5 +1,5 @@
 import unittest
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from math import ceil
 
 import mujoco as mj
@@ -8,12 +8,30 @@ from scipy.spatial.transform import Rotation
 
 from c3_evaluate import PhysicsTrace
 from c3_receiver import OPEN, SLOT
-from c3_scenarios import BaselineReceiverHook, FIXTURES, SCENARIOS, SEEDS, make_platform, scenario_spec
+from c3_runner import matched_matrix
+from c3_scenarios import (BaselineReceiverHook, FIXTURES, SCENARIOS, SEEDS, V2_SCENARIOS,
+                          frozen_human_script, make_platform, scenario_spec)
 from hardware_contracts import HEAD
 from test_c3_reset import visibility
 
 
 class ScenarioTests(unittest.TestCase):
+    def test_v2_frozen_matches_are_model_independent_and_immutable(self):
+        self.assertEqual(SCENARIOS, ("S0", "S1", "S2", "S3"))
+        matrix = matched_matrix(["a", "b"], V2_SCENARIOS, SEEDS, human_mode="frozen")
+        hashes = {}
+        for row in matrix:
+            name, seed = row["spec"]["name"], row["spec"]["seed"]
+            script = frozen_human_script(name, seed)
+            self.assertEqual(row["human_script_sha256"], script.sha256)
+            hashes.setdefault((name, seed), set()).add(script.sha256)
+            with self.assertRaises(FrozenInstanceError):
+                script.events[0].at_ms = 0
+        self.assertEqual(len(matrix), 30)
+        self.assertEqual(len(hashes), 15)
+        self.assertTrue(all(len(values) == 1 for values in hashes.values()))
+        self.assertEqual(len(set.union(*hashes.values())), 15)
+
     def test_all_resets_preserve_neutral_robot_and_settle(self):
         expected_robot = None
         nominal = None
