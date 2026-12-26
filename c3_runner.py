@@ -12,15 +12,16 @@ from time import monotonic
 import tomllib
 from urllib.parse import urlsplit
 
-from c3_agents import (ModelProfile, OpenAIC3Agent, OpenAITransport, ProviderCircuit,
+from c3_agents import (ROBOT_CONTEXT_V2, ModelProfile, OpenAIC3Agent, OpenAITransport, ProviderCircuit,
                        ProviderFailure, ScriptedC3Agent, packed, probe_contexts)
 from c3_budget import BudgetLedger, BudgetStop, HARD_CAP, MICRO, Price, RoleLimit, exclusive, quote, usd_to_micro
 from c3_contracts import AtomicCall, AtomicResult, tool_schemas
-from c3_evaluate import PhysicsTrace, physical_safety_diagnostics, score_episode, write_json
+from c3_evaluate import (PROGRESS_FIELDS, PhysicsTrace, manipulation_progress, physical_safety_diagnostics,
+                         score_episode, write_json)
 from c3_human_llm import MODES, PROFILE as HUMAN_PROFILE, HumanAction, LiveHumanPolicy, MockHumanTransport, human_profile
 from c3_receiver import POSTURES
 from c3_scenarios import (BaselineReceiverHook, HUMAN_SCRIPTS, SCENARIOS, SEEDS, V2_SCENARIOS,
-                          frozen_human_script, make_platform, scenario_spec)
+                          frozen_human_script, make_platform, require_head_stereo, scenario_spec)
 from c3_mujoco import C3MuJoCo, CALIBRATION, SCENE
 from c3_tools import CIMockVision, CISGBMVision, C3Tools
 from c3_vision_client import PerceptionInfraFailure, VisionClient, engine_digest
@@ -134,6 +135,7 @@ def _legacy_main():
 
 MAX_TELEMETRY_BYTES = 32 * 1024**2
 PREFLIGHT_CAP = 400_000
+PREFLIGHT_PROBES = ("text_tool", "image_tool", "tool_result")
 
 
 def _load(path):
@@ -212,25 +214,73 @@ def _vision_parameters(args):
     return dict(port=url.port, expected_digest=engine_digest(args.vision_inventory_digest))
 
 
-def _provider_receipt(path, profiles):
+def _provider_protocol(context_schema):
+    pins = {key: value for key, value in _frozen_sources().items() if key in ("source", "tools", "auth_adapter")}
+    if context_schema == ROBOT_CONTEXT_V2:
+        from c3_audit import robot_context_digest
+        pins.update(context_schema=context_schema, robot_context_schema_sha256=robot_context_digest())
+    return pins
+
+
+def _preflight_document(pins):
+    return dict(schema="hri.c3.preflight.v1", protocol=pins, models={}, complete=False,
+                anti_leak_verified=False, official_ranking_eligible=False)
+
+
+def _provider_receipt(path, profiles, context_schema=None, *, budget=None):
     if path is None:
         raise ValueError("Paid eval requires --preflight-report from an explicitly authorized preflight")
-    doc = _load(path)
+    raw = path.read_bytes()
+    doc = json.loads(raw)
+    pins = _provider_protocol(context_schema)
     if (type(doc) is not dict or doc.get("schema") != "hri.c3.preflight.v1" or doc.get("complete") is not True
             or type(doc.get("models")) is not dict
-            or doc.get("protocol") != {key: value for key, value in _frozen_sources().items()
-                                      if key in ("source", "tools", "auth_adapter")}
+            or doc.get("protocol") != pins
             or type(doc.get("spend_micro")) is not int or not 0 <= doc["spend_micro"] <= PREFLIGHT_CAP):
         raise ValueError("Preflight receipt does not match the frozen provider configuration")
-    for name, profile in profiles.items():
-        row = doc["models"].get(name)
+    configured, _, default_budget = model_config()
+    available = {**configured, **profiles}
+    if not profiles.keys() <= doc["models"].keys() <= available.keys():
+        raise ValueError("Preflight receipt does not cover the requested model set")
+    prices = {}
+    for name, row in doc["models"].items():
+        profile = available[name]
         endpoints = (profile.endpoint, "chat") if profile.chat_fallback else (profile.endpoint,)
         if (type(row) is not dict or row.get("status") != "READY"
                 or packed(row.get("configuration")) != packed(asdict(profile))
                 or not profile.permits(row.get("resolved"))
                 or row.get("endpoint") not in endpoints):
             raise ValueError(f"Preflight receipt has an unverified model, endpoint, or price for {name}")
-    return doc
+        if row.get("probes") != list(PREFLIGHT_PROBES):
+            raise ValueError(f"Preflight receipt has an incomplete probe sequence for {name}")
+        profile.verify_price(profile.price)
+        prices[name] = profile.price
+
+    cap, ledger_hash = doc.get("ledger_ceiling_micro"), doc.get("ledger_sha256")
+    if (type(cap) is not int or not 0 < cap <= PREFLIGHT_CAP or type(ledger_hash) is not str
+            or not re.fullmatch(r"[0-9a-f]{64}", ledger_hash)):
+        raise ValueError("Preflight receipt is missing bound accounting evidence")
+    try:
+        ledger = _new_ledger(path.parent, _digest(_preflight_document(pins)), prices, cap,
+                             default_budget if budget is None else budget, resume=True)
+        requests = ledger.requests(expected_sha256=ledger_hash)
+    except (OSError, BudgetStop) as exc:
+        raise ValueError("Preflight accounting evidence does not match the receipt") from exc
+    expected = {("probe-" + name, name, decision) for name in prices for decision in range(len(PREFLIGHT_PROBES))}
+    # Ledger replay verifies attempt order. Each final attempt must confirm
+    # usage and a valid tool reply on the combination selected by the receipt.
+    final = {key[:3]: row for key, row in requests.items()}
+    if (final.keys() != expected
+            or any(row["event"] not in ("confirm", "conservative", "unbilled") for row in requests.values())
+            or any(row["event"] != "confirm" or "response_sha256" not in row for row in final.values())):
+        raise ValueError("Preflight accounting does not cover every successful probe")
+    for (_, name, _), attempt in final.items():
+        model = doc["models"][name]
+        if attempt.get("probe_identity") != [model["endpoint"], model["resolved"]]:
+            raise ValueError(f"Preflight probe identity does not match the endpoint and snapshot for {name}")
+    if doc["spend_micro"] != sum(row["cost_micro"] for row in requests.values()):
+        raise ValueError("Preflight spending does not match the accounting evidence")
+    return doc, raw
 
 
 def preflight(args, models, prices, budget, *, transport_factory=_live_transport):
@@ -241,9 +291,9 @@ def preflight(args, models, prices, budget, *, transport_factory=_live_transport
     output = args.output_dir
     if (output / "preflight.json").exists() or (output / "budget_ledger.jsonl").exists():
         raise ValueError("Preflight requires a fresh output folder")
-    pins = {key: value for key, value in _frozen_sources().items() if key in ("source", "tools", "auth_adapter")}
-    document = dict(schema="hri.c3.preflight.v1", protocol=pins, models={}, complete=False,
-                    anti_leak_verified=False, official_ranking_eligible=False)
+    context_schema = ROBOT_CONTEXT_V2 if getattr(args, "scoring_version", "c3_v1") == "c3_v2" else None
+    pins = _provider_protocol(context_schema)
+    document = _preflight_document(pins)
     ledger = _new_ledger(output, _digest(document), prices, cap, budget)
     transport = transport_factory()
     try:
@@ -260,16 +310,21 @@ def preflight(args, models, prices, budget, *, transport_factory=_live_transport
                 continue
             agent = OpenAIC3Agent(profile, transport, ledger, "probe-" + name, circuit=circuit,
                                   resolved=discovered if discovered != profile.name else None)
-            text, image = probe_contexts()
+            text, image = probe_contexts(context_schema)
+            identity = None
             try:
-                for turn, (probe, context) in enumerate((("text_tool", text), ("image_tool", image),
-                                                         ("tool_result", image))):
+                for turn, (probe, context) in enumerate(zip(PREFLIGHT_PROBES, (text, image, image), strict=True)):
                     diagnostics = row["probe_diagnostics"][probe] = []
                     agent.context = context
                     if turn == 2 and not agent.continuation:
                         diagnostics.append(dict(stage="continuation", reason="missing_native_continuation"))
                         raise ProviderFailure("schema")
-                    call = agent.decide(turn, diagnostics=diagnostics)
+                    call = agent.decide(turn, diagnostics=diagnostics, preflight_probe=True)
+                    probe_identity = agent.endpoint, agent.resolved
+                    if identity is not None and probe_identity != identity:
+                        diagnostics.append(dict(stage="probe", reason="probe_identity_changed"))
+                        raise ProviderFailure("schema")
+                    identity = probe_identity
                     context.record(call, AtomicResult(call.call_id, "ok", 0., 0.))
                     row["probes"].append(probe)
                 row.update(status="READY", resolved=agent.resolved, endpoint=agent.endpoint)
@@ -284,9 +339,12 @@ def preflight(args, models, prices, budget, *, transport_factory=_live_transport
             row["status"] == "READY" for row in document["models"].values())
     except ProviderFailure as exc:
         document["failure"] = exc.code
+        document["provider_diagnostic"] = exc.diagnostic(
+            stage="inventory", http_status=transport.last_http_status if isinstance(transport, OpenAITransport) else None)
     finally:
         account = ledger.totals()
         document["spend_micro"] = account["charged_micro"] + account["outstanding_micro"]
+        document.update(ledger_ceiling_micro=cap, ledger_sha256=_artifact_hash(ledger.path))
         write_json(output / "preflight.json", document)
     return document["complete"]
 
@@ -319,6 +377,7 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, bio
     stop = "tool_budget"
     metrics = dict(tool_calls=0, vision_calls=0, wall_seconds=0., sim_seconds=0.)
     telemetry = None
+    trace = None
     scoring_version = getattr(args, "scoring_version", "c3_v1")
     parallel_safety = scoring_version == "c3_v1" and getattr(args, "private_m2b", False)
     scoring = {} if scoring_version == "c3_v1" else dict(scoring_version=scoring_version)
@@ -327,12 +386,18 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, bio
     def save(state, pending=None):
         _checkpoint(path, row, frozen, state=state, turns=turns, metrics=metrics, pending=pending)
 
+    def report_failure(diagnostic):
+        metrics.setdefault("provider_diagnostics", []).append(dict(diagnostic, decision=turn))
+        save("executed" if turns else "started")
+
     save("started")
     try:
         if args.backend == "c2c_gpu":
             vision.reset()
         platform_args = {} if human_policy is None else {"human_policy": human_policy}
         with make_platform(spec, **platform_args) as platform:
+            if scoring_version == "c3_v2" and spec.name not in V2_SCENARIOS:
+                require_head_stereo(platform)
             independent = spec.name in V2_SCENARIOS
             hook = None if independent else BaselineReceiverHook(platform, spec)
             trace = PhysicsTrace(platform, hook, biomechanics=biomechanics is not None)
@@ -348,7 +413,8 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, bio
                     stop = "clock_budget" if platform.ticks >= tools.sim_tick_limit else "wall_budget"
                     break
                 try:
-                    call = agent.decide(turn, previous, deadline=deadline, now=monotonic)
+                    options = {"diagnostics": report_failure} if isinstance(agent, OpenAIC3Agent) else {}
+                    call = agent.decide(turn, previous, deadline=deadline, now=monotonic, **options)
                 except BudgetStop:
                     account = ledger.totals()
                     halt = "budget_review" if account["outstanding_micro"] or account["overruns"] else None
@@ -356,6 +422,7 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, bio
                     break
                 except ProviderFailure as exc:
                     stop = "provider_failure"
+                    metrics["primary_failure"] = dict(stop=stop, code=exc.code)
                     if exc.code in ("ambiguous", "oversized", "authentication", "denied", "schema",
                                     "quota", "circuit_open", "configuration"):
                         halt = exc.code
@@ -416,20 +483,30 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, bio
                 telemetry["safety_intervals"] = safety.document()
     except PerceptionInfraFailure:
         stop = "PERCEPTION_INFRA_FAILURE"
+        metrics["primary_failure"] = dict(stop=stop)
         score = score_episode([], [], expected_ms=0, weight_n=1., stop=stop, **scoring)
     finally:
         if args.backend == "c2c_gpu":
             # A fault on close is infrastructure evidence, not a capability result.
             try:
                 vision.close()
-            except PerceptionInfraFailure:
-                stop = "PERCEPTION_INFRA_FAILURE"
-                score = score_episode([], [], expected_ms=0, weight_n=1., stop=stop, **scoring)
+            except Exception as exc:
+                metrics["cleanup_failure"] = ProviderFailure(
+                    "unavailable", exception_class=type(exc).__name__).diagnostic(stage="vision_close")
+                if isinstance(exc, PerceptionInfraFailure):
+                    metrics["cleanup_failure"].update(reason="PERCEPTION_INFRA_FAILURE",
+                                                       exception_class="PerceptionInfraFailure")
+                if stop not in ("provider_failure", "uncertain", "PERCEPTION_INFRA_FAILURE", "physics_fault"):
+                    stop = "PERCEPTION_INFRA_FAILURE"
+                    score = score_episode([], [], expected_ms=0, weight_n=1., stop=stop, **scoring)
     metrics.update(wall_seconds=round(monotonic()-start, 3), stop=stop,
                    **ledger.totals(robot_account))
     if human_policy is not None:
         metrics["human_accounting_mock"] = ledger.totals(row["human_account_id"])
     score.update(official_ranking_eligible=False, perception_backend=args.backend)
+    score["manipulation_progress"] = manipulation_progress(trace, turns, score)
+    if scoring_version == "c3_v2":
+        score["physical_safety_status"] = score["physical_safety"].get("status")
     if biomechanics is not None and telemetry is not None:
         telemetry["biomechanics"] = trace.biomechanics_document(
             biomechanics, expected, score, parallel_safety=telemetry.get("physical_safety") if parallel_safety else None)
@@ -480,6 +557,8 @@ def _read_episode(path, row, frozen, ledger, *, resolved=None, scoring_version="
         score = _load(path / "score.json")
         if score.get("scoring_version", "c3_v1") != scoring_version:
             raise ValueError("Completed episode scoring version mismatch")
+        if score.get("anti_leak_verified") is not False or score.get("official_ranking_eligible") is not False:
+            raise ValueError("Completed episode contains unverified eligibility flags")
         return score, saved["metrics"]
     if resolved is None and not account["submissions"] and not (human_account and human_account["submissions"]):
         return None
@@ -487,6 +566,7 @@ def _read_episode(path, row, frozen, ledger, *, resolved=None, scoring_version="
     # excluded and kept with its accepted/executed history and billing evidence.
     score = score_episode([], [], expected_ms=0, weight_n=1., stop="interrupted", scoring_version=scoring_version)
     score.update(official_ranking_eligible=False, interrupted_checkpoint=phase, pending_tool=pending)
+    score["manipulation_progress"] = manipulation_progress(None, turns, score)
     metrics = dict(saved["metrics"], stop="interrupted", **account)
     if human_account is not None:
         metrics["human_accounting_mock"] = human_account
@@ -558,6 +638,16 @@ def _summary(output, manifest, results, totals, halt):
                      "{strict_success} | {safety_stops} | {count} | {tool_calls} | {vision_calls} | "
                      "{usd:.6f} | {wall_seconds} |".format(**row, usd=row["spent_micro"]/MICRO,
                                                           count=row["unsafe" if v2 else "unsafe_orientation"]))
+    progress = [r for r in results if "manipulation_progress" in r["score"]]
+    if progress:
+        lines.extend(("", "## Episode manipulation progress", "",
+                      "| Episode | " + " | ".join(PROGRESS_FIELDS) + " |",
+                      "|---|" + "---:|" * len(PROGRESS_FIELDS)))
+        for entry in progress:
+            metrics = entry["score"]["manipulation_progress"]
+            values = [f"{metrics[key]:.6g}" if type(metrics[key]) is float else str(metrics[key])
+                      for key in PROGRESS_FIELDS]
+            lines.append("| " + " | ".join([entry["episode_id"], *values]) + " |")
     if halt:
         lines.extend(("", "Stopped with " + halt + "."))
     (output / "SUMMARY.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -579,7 +669,10 @@ def run_campaign(args, models, prices, budget, *, agent_factory=None, transport_
     authorized_cap = min(args.confirm_micro, args.max_micro) if paid else args.max_micro
     if paid and (not authorized_cap or quoted > authorized_cap):
         raise ValueError("Paid eval requires explicit confirmation covering the estimated matrix ceiling")
-    receipt = _provider_receipt(args.preflight_report, models) if paid else None
+    scoring_version = getattr(args, "scoring_version", "c3_v1")
+    context_schema = ROBOT_CONTEXT_V2 if scoring_version == "c3_v2" else None
+    receipt, receipt_bytes = (_provider_receipt(args.preflight_report, models, context_schema, budget=budget)
+                              if paid else (None, None))
     vision_params = _vision_parameters(args) if paid else None
     campaign_cap = authorized_cap - (receipt["spend_micro"] if receipt else 0)
     if paid and quoted > campaign_cap:
@@ -612,11 +705,14 @@ def run_campaign(args, models, prices, budget, *, agent_factory=None, transport_
         else:
             manifest["human_actor"].update(transport="offline_mock", tariff=asdict(human.price),
                                            limits=human.role.document(), snapshot=human.mock_snapshot)
-    scoring_version = getattr(args, "scoring_version", "c3_v1")
     if scoring_version == "c3_v2":
+        from c3_audit import v2_protocol_pins
         from c3_safety_physics import PROFILE
         manifest.update(schema="hri.c3.run.v2", scoring_version=scoring_version)
         manifest["sources"]["safety_profile"] = _artifact_hash(PROFILE)
+        manifest["v2_protocol"] = v2_protocol_pins(
+            inventory=args.vision_inventory_digest if paid else None,
+            provider_receipt=receipt_bytes)
     elif scoring_version != "c3_v1":
         raise ValueError("Unknown C3 scoring version")
     elif getattr(args, "private_m2b", False):
@@ -709,7 +805,7 @@ def run_campaign(args, models, prices, budget, *, agent_factory=None, transport_
             profile = replace(models[name], endpoint=compatible["endpoint"],
                               chat_fallback=False)
             agent = OpenAIC3Agent(profile, transport, ledger, row["id"], circuit=circuit,
-                                  resolved=compatible["resolved"])
+                                  resolved=compatible["resolved"], context_schema=context_schema)
         elif human_mode != "legacy":
             # Fixed offline robot clock exercise, shared by every scenario and model.
             wait = ("wait_for_contact_or_release", dict(arm="right", event="timeout", timeout_s=2.))

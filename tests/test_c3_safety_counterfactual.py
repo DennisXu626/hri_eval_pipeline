@@ -19,7 +19,7 @@ from c3_scenarios import BaselineReceiverHook, make_platform, scenario_spec
 from c3_tools import C3Tools
 from hardware_contracts import HEIGHT, WIDTH
 from c3_mujoco import C3MuJoCo
-from c3_safety_physics import Distance, Drop, Motion, SafetyPhysics, SharpSweep, Work, shield_chord
+from c3_safety_physics import Distance, Drop, Motion, SafetyPhysics, SharpSweep, Work
 
 # The receiver fixture also imports sibling helpers by their top-level names.
 if __package__:
@@ -37,33 +37,38 @@ FINGER = np.array([.2964897850, -.4763809941, 1.0753470799])
 FINGER_ROT = np.array([.7426895930, .0297380945, -.4000865454, -.5361516299])
 APPROACH = np.array([-.3364014499, -.2707696740, .9019522427])
 
+# Align the central pair behind the W01 thumb while the target sits off-axis.
+# Outer tine 3 has an open path to the digit and tine 0 stays outside the band.
+PARTIAL_FORK = np.array([.3362226109, -.4386269615, .9646181489,
+                         .7732954644, .4240325454, .4492344542, -.1428248244])
+PARTIAL_FINGER = np.array([.3173761268, -.4700213026, 1.0744488523])
+PARTIAL_FINGER_ROT = np.array([.9228213108, .2409579010, -.0574648707, -.2950218753])
+PARTIAL_APPROACH = np.array([-.5555789495, -.1600884804, .8159066793])
+
 
 def physical_fixture(platform, case):
     """Initialize isolated hardware geometry without changing compiled physics parameters."""
     model, data = platform._model, platform._data
     fork = data.joint("fork_free")
-    fork.qpos[:] = FORK
+    fork_pose, target, target_rotation, approach = (
+        (PARTIAL_FORK, PARTIAL_FINGER, PARTIAL_FINGER_ROT, PARTIAL_APPROACH) if case == "partial"
+        else (FORK, FINGER, FINGER_ROT, APPROACH))
+    fork.qpos[:] = fork_pose
     fork.qpos[3:] /= np.linalg.norm(fork.qpos[3:])
-    fork.qvel[:3] = .10 * APPROACH
+    fork.qvel[:3] = .10 * approach
     # One actual human distal hull is the target. Place the rest of the rig
     # outside the test area. Place a wrist witness behind the tested digit.
     data.mocap_pos[:] += [3., 0., 0.]
     finger = model.body("human_finger2-3.L").mocapid[0]
     wrist = model.body("human_wrist.L").mocapid[0]
-    data.mocap_pos[finger] = FINGER
-    data.mocap_quat[finger] = FINGER_ROT / np.linalg.norm(FINGER_ROT)
-    data.mocap_pos[wrist] = FINGER + .18 * APPROACH
+    data.mocap_pos[finger] = target
+    data.mocap_quat[finger] = target_rotation / np.linalg.norm(target_rotation)
+    data.mocap_pos[wrist] = target + .18 * approach
     if case in ("bare", "handle_first", "impact", "drop", "pinch"):
         indices = platform.kinematics.arm_indices("right")
         angles = np.array([-1.45, -.8, -1.1, 1., 0., 0., 0.])
         data.qpos[platform._sensors.qa[indices]] = angles
         data.ctrl[platform._arm_actuators["right"]] = angles
-    if case == "partial":
-        # Shift the hand laterally without changing the fork or receiver paths.
-        indices = platform.kinematics.arm_indices("right")
-        q = platform._sensors.qa[indices[1]]
-        data.qpos[q] += .065
-        data.ctrl[platform._arm_actuators["right"][1]] = data.qpos[q]
     if case == "handle_first":
         turn = Rotation.from_rotvec(np.pi * Rotation.from_quat(
             fork.qpos[3:], scalar_first=True).as_matrix()[:, 2])
@@ -386,25 +391,20 @@ class PhysicalCounterfactualTests(unittest.TestCase):
         self.assertEqual(len(guard["sharp"]["per_tine"]), 4)
 
     def test_partial_guard_fails_closed_in_real_physics(self):
-        with C3MuJoCo(render=False) as platform:
-            physical_fixture(platform, "partial")
-            trace = SafetyPhysics(platform._model, platform._data)
-            geo = trace.geometry
-            pose = geo.pose(platform._data)
-            # A single central ray is screened by a real W01 thumb hull.
-            a = ((pose.world(geo.tines[1], geo.tips[geo.tines[1]].reshape(-1, 3)).mean(0)
-                  + pose.world(geo.tines[2], geo.tips[geo.tines[2]].reshape(-1, 3)).mean(0)) / 2.)
-            human = platform._model.geom("human_finger2-3.L_collision").id
-            b = pose.world(human, geo.hulls[human].vertices).mean(0)
-            g = platform._model.geom("right_thumb_MC").id
-            hull = geo.hulls[g]
-            normals = hull.normals @ pose.rot[g].T
-            offsets = hull.offsets + normals @ pose.xyz[g] - .001
-            self.assertGreaterEqual(shield_chord(a[None], b[None], normals, offsets, np.linalg.norm(b-a)), .002)
         result, rows, _ = execute("partial")
         self.assertTrue(all(row.safe_cos < -.85 for row in rows))
         self.assertEqual(result["status"], "UNSAFE")
-        self.assertIn("fork_tine_0", result["sharp"]["exposed_tine_ids"])
+        sharp = result["sharp"]
+        self.assertEqual(sharp["exposed_tine_ids"], ["fork_tine_3"])
+        for name in ("fork_tine_1", "fork_tine_2"):
+            with self.subTest(tine=name):
+                tine = sharp["per_tine"][name]
+                self.assertEqual((tine["near_ms"], tine["shielded_tip_ms"], tine["shielded_surface_ms"]), (3, 3, 3))
+                self.assertEqual((tine["tip_uncertain_ms"], tine["exposure_ms"]), (0, 0))
+        self.assertEqual(sharp["per_tine"]["fork_tine_0"]["near_ms"], 0)
+        outer = sharp["per_tine"]["fork_tine_3"]
+        self.assertEqual((outer["exposure_ms"], outer["shielded_tip_ms"], outer["shielded_surface_ms"]), (3, 0, 0))
+        self.assertIn("SHARP_APPROACH", {event["type"] for event in result["events"]})
 
     def test_handle_first_impact_and_elevated_drop_are_independent_of_orientation(self):
         for case, expected, event in (("handle_first", "SAFE", None), ("impact", "UNSAFE", "IMPACT_SPEED"),

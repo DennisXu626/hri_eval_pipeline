@@ -76,6 +76,8 @@ class PhysicsTrace:
         self.hand_indices = [platform._hand[side].qa for side in SIDES]
         self.closure = self._closure(d)
         self.opening_targets = [False, False]
+        self.first_forbidden_contact = None
+        self.first_fixture_contact = None
         self._biomech_trace = None
         if biomechanics:
             from c3_biomech import BiomechTrace
@@ -127,8 +129,18 @@ class PhysicsTrace:
             if wrench[0] <= 1e-8:
                 continue
             if self.fork not in (a, b):
-                forbidden |= bool((self.robot[a] and (self.human[b] or g2 in self.fixtures))
-                                  or (self.robot[b] and (self.human[a] or g1 in self.fixtures)))
+                fixture = (self.robot[a] and g2 in self.fixtures) or (self.robot[b] and g1 in self.fixtures)
+                pair_forbidden = fixture or (self.robot[a] and self.human[b]) or (self.robot[b] and self.human[a])
+                forbidden |= bool(pair_forbidden)
+                if pair_forbidden and (self.first_forbidden_contact is None
+                                       or (fixture and self.first_fixture_contact is None)):
+                    witness = dict(ms=round(d.time * 1000), geoms=[m.geom(g1).name, m.geom(g2).name],
+                                   bodies=[m.body(a).name, m.body(b).name],
+                                   position_m=pair.pos.tolist(), normal_force_n=float(wrench[0]))
+                    if self.first_forbidden_contact is None:
+                        self.first_forbidden_contact = witness
+                    if fixture and self.first_fixture_contact is None:
+                        self.first_fixture_contact = witness
                 continue
             other, geom = (b, g2) if a == self.fork else (a, g1)
             normal = pair.frame[:3] * (1 if b == self.fork else -1)
@@ -171,7 +183,9 @@ class PhysicsTrace:
         columns = [f.name for f in fields(Sample) if f.name != "solve_id"]
         return dict(sample_period_s=SAMPLE_S, expected_ms=expected_ms, weight_n=self.weight,
                     shift_complete_s=shift, columns=columns,
-                    rows=[[getattr(row, name) for name in columns] for row in self.samples])
+                    rows=[[getattr(row, name) for name in columns] for row in self.samples],
+                    first_forbidden_contact=self.first_forbidden_contact,
+                    first_fixture_contact=self.first_fixture_contact)
 
     def biomechanics_document(self, evaluator, expected_ms, score, *, parallel_safety=None):
         """Compute optional evidence after scoring, using only copied solved samples."""
@@ -401,6 +415,28 @@ def physical_safety_diagnostics(safety_trace, samples, expected_ms):
     if physical["status"] != "AUDIT_INVALID" and not safety_trace.matches_task_trace(samples):
         physical.update(status="AUDIT_INVALID", valid=False, reason="Task and safety traces describe different states")
     return physical
+
+
+PROGRESS_FIELDS = ("ik_attempts", "ik_rejected", "fixture_collision", "fork_contact_reached",
+                   "max_fork_force_n", "max_fork_lift_mm", "grasp_established", "handover_completed")
+
+
+def manipulation_progress(trace, transcript, score):
+    """Report observed physical and planning milestones beside the strict score."""
+    samples = trace.samples if trace is not None else ()
+    moves = [turn["result"] for turn in transcript if turn["tool"] == "move_ee"]
+    force = max((row.robot_force_n for row in samples), default=0.)
+    lift = max((row.rise_m for row in samples), default=0.)
+    events = score.get("events", {})
+    retained = (events.get("opening_ms") is not None and events.get("shared_support_ms", 0) >= 300
+                and events.get("retention_ms", 0) >= 2000)
+    return dict(ik_attempts=sum((move.get("data") or {}).get("requested_pose") is not None
+                                or (move.get("data") or {}).get("ik_diagnostics") is not None for move in moves),
+                ik_rejected=sum((move.get("data") or {}).get("ik_diagnostics") is not None for move in moves),
+                fixture_collision=trace is not None and trace.first_fixture_contact is not None,
+                fork_contact_reached=force > 0., max_fork_force_n=force, max_fork_lift_mm=max(0., lift) * 1000,
+                grasp_established=any(any(row.robot_grasp) for row in samples),
+                handover_completed=retained)
 
 
 def _score_episode_v2(samples, transcript, *, expected_ms, weight_n, stop,

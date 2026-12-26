@@ -1,6 +1,6 @@
 """Offline independent checks. No writable approval flag in the execution path."""
 import ast
-from dataclasses import replace
+from dataclasses import fields, replace
 from inspect import getsourcefile
 import json
 import os
@@ -13,11 +13,12 @@ from unittest.mock import patch
 import mujoco as mj
 import numpy as np
 
-from c3_agents import ModelProfile, PublicContext, request_payload
-from c3_contracts import AtomicCall, HumanHandResult, Pose
-from c3_mujoco import C3MuJoCo, CALIBRATION
-from c3_receiver import AnatomicalArm
-from c3_human_llm import HumanDecisionView, human_request
+from c3_agents import (ROBOT_CONTEXT_V2, ROBOT_STATE_V2_FIELDS, ModelProfile, PublicContext,
+                       request_payload, strict_tools)
+from c3_contracts import AtomicCall, HumanHandResult, Pose, tool_schemas
+from c3_mujoco import C3MuJoCo, CALIBRATION, SCENE
+from c3_receiver import AnatomicalArm, POSTURES
+from c3_human_llm import PROFILE as HUMAN_PROFILE, PRIMITIVES, HumanDecisionView, human_request
 from c3_robot import C3HandController, W01_LOOKUP_TABLES, W01_SOFT_LIMITS
 from c3_runner import _log_value
 from c3_tools import C3Tools, CIMockVision
@@ -40,8 +41,35 @@ support_force score_file object_id reference_index api_key credentials model_nam
 object_pose_gt human_target robot_holds human_supports transfer_state sim_state task_name
 scenario_name task trial_id local_path private_path model_id reference_trajectory
 _receiver _receiver_plan ready_since shift_m delay_s shared_ms retained_ms final_up_n""".split())
-PUBLIC = {"c3_contracts", "c3_tools", "c3_tracking", "c3_vision_client", "c3_vision_server", "c3_robot",
-          "c3_operator", "c3_agents", "c3_budget", "c3_client_results"}
+DOMAINS = {
+    "PUBLIC_ROBOT": frozenset({"c3_contracts", "c3_tools", "c3_tracking", "c3_vision_client", "c3_vision_server",
+                              "c3_robot", "c3_operator", "c3_agents", "c3_client_results", "c3_demo_control"}),
+    "ACCOUNTING": frozenset({"c3_budget"}),
+    "PRIVATE_SIMULATION": frozenset({"c3_mujoco", "c3_receiver", "c3_runner", "c3_scenarios"}),
+    "PRIVATE_ACTOR": frozenset({"c3_human_llm"}),
+    "PRIVATE_EVALUATOR": frozenset({"c3_safety_physics", "c3_biomech", "c3_evaluate", "c3_audit"}),
+    "PRIVATE_VISUALIZATION": frozenset(),  # Reserved for independently reviewed c3_demo_render.
+}
+DOMAIN_OF = {module: domain for domain, modules in DOMAINS.items() for module in modules}
+PUBLIC = DOMAINS["PUBLIC_ROBOT"]
+DOMAIN_IMPORTS = {
+    "PUBLIC_ROBOT": {"PUBLIC_ROBOT"},
+    "ACCOUNTING": {"ACCOUNTING"},
+    "PRIVATE_SIMULATION": {"PRIVATE_SIMULATION", "PRIVATE_ACTOR"},
+    "PRIVATE_ACTOR": {"ACCOUNTING"},
+    "PRIVATE_EVALUATOR": {"PRIVATE_EVALUATOR"},
+    "PRIVATE_VISUALIZATION": {"PRIVATE_VISUALIZATION"},
+}
+# The driver wires the domains together. The audit and scorer read private evidence.
+CROSS_DOMAIN_IMPORTS = {
+    "c3_agents": {"c3_budget"},
+    "c3_mujoco": {"c3_robot", "c3_contracts"},
+    "c3_runner": {"c3_agents", "c3_contracts", "c3_tools", "c3_vision_client", "c3_budget", "c3_audit",
+                  "c3_biomech", "c3_evaluate", "c3_safety_physics"},
+    "c3_evaluate": {"c3_receiver"},
+    "c3_audit": {"c3_agents", "c3_contracts", "c3_human_llm", "c3_mujoco", "c3_receiver", "c3_robot",
+                 "c3_runner", "c3_scenarios", "c3_tools", "c3_vision_client"},
+}
 SAFETY_PRIVATE = {"c3_safety_physics", "SafetyPhysics", "_safety_listener", "safety_trace",
                   "physical_safety", "safety_intervals", "geometry_sha256", "shield_geom_ids", "first_unresolved",
                   "private_m2b", "private_telemetry", "solve_id", "fork_xyz", "human_grip", "human_up_n",
@@ -72,15 +100,16 @@ HUMAN_PRIVATE = set("""c3_human_llm human_actor human_mode human_policy human_ac
 _human_script _human_policy _human_clock _own_contact human_script_sha256 future_human_events
 actor_state own_posture own_contact_state remaining_perturbations available_actions script_sha256 reflexes""".split())
 HUMAN_ONLY_IMPORTS = {"dataclasses", "hashlib", "json", "math", "pathlib", "tomllib", "typing", "c3_budget"}
-IMPORTS = PUBLIC | set("""ast base64 collections dataclasses functools hashlib http.client http.server io json
+IMPORTS = PUBLIC | {"c3_budget"} | set("""ast base64 collections dataclasses functools hashlib http.client http.server io json
 math numpy pathlib PIL re secrets time typing types argparse scipy.spatial.transform hardware_contracts
 perception perception_assets""".split())
 
 
 def inspect_source(name, text):
     tree = ast.parse(text)
-    public = name in PUBLIC
-    allowed = IMPORTS.copy()
+    public = name in PUBLIC or name == "c3_budget"
+    domain = DOMAIN_OF[name]
+    allowed = set(IMPORTS)
     if name == "c3_robot":
         allowed.update(("hri_benchmark.hand_control", "mujoco_sensors", "mujoco"))
     if name == "c3_vision_server":
@@ -102,8 +131,9 @@ def inspect_source(name, text):
                 check(all(a.name in {"BoundedSemaphore", "Lock"} for a in node.names))
                 modules = []
             for module in modules:
-                if module == "c3_client_results":
-                    check(name in {"c3_agents", "c3_robot", "c3_tools"})
+                if module.startswith("c3_"):
+                    check(DOMAIN_OF.get(module) in DOMAIN_IMPORTS[domain]
+                          or module in CROSS_DOMAIN_IMPORTS.get(name, ()))
                 if name == "c3_runner" and module == "c3_agents"[3:] and isinstance(node, ast.ImportFrom):
                     check({a.name for a in node.names} == {"_NoRedirects", "_resolve_api_key"})
                     continue
@@ -134,6 +164,8 @@ def inspect_source(name, text):
             if name == "c3_runner" and value == "c3_agents.py"[3:]:
                 continue  # Hash the reused credential implementation into the frozen protocol.
             check(not set(value.split(".")) & LEGACY)
+            if name == "c3_human_llm":
+                check(value not in {"__import__", "import_module", "eval", "exec", "globals", "*"})
             if public:
                 check(value not in HUMAN_PRIVATE)
                 check(value not in SAFETY_PRIVATE)
@@ -145,14 +177,14 @@ def inspect_source(name, text):
                     r"(^|[/\\])(private|scores?|ground_truth)([/\\.]|$)|^(gt_|oracle_|native_)", value.lower()))
                 if name in ("c3_tracking", "c3_vision_client", "c3_vision_server"):
                     check(value not in PROMPTS and value not in PROMPTS.values())
-                if name in ("c3_tracking", "c3_tools", "c3_contracts", "c3_operator", "c3_client_results"):
+                if name in ("c3_tracking", "c3_tools", "c3_contracts", "c3_operator", "c3_client_results",
+                            "c3_demo_control"):
                     check(value not in ("open", "read_bytes", "read_text") or isinstance(node, ast.Constant))
 
 
 def static_checks(root=ROOT):
     files = {f.stem: f for f in root.glob("c3_*.py")}
-    require(set(files) == PUBLIC | {"c3_mujoco", "c3_receiver", "c3_runner", "c3_audit",
-                                   "c3_scenarios", "c3_evaluate", "c3_safety_physics", "c3_biomech", "c3_human_llm"},
+    require(set(files) == set(DOMAIN_OF) and len(DOMAIN_OF) == sum(map(len, DOMAINS.values())),
             "Unreviewed module graph")
     for name, path in files.items():
         inspect_source(name, path.read_text(encoding="utf8"))
@@ -265,19 +297,20 @@ def behavioral_checks():
                          AtomicCall("6", "locate_object", json.dumps(dict(asset="fork_v1", prompt="a fork."))),
                          AtomicCall("7", "move_ee", json.dumps(dict(arm="right", frame="ee",
                                                                  pose_6d=[0, 0, 0, 0, 1, 0, 0])))]
-                context, transcript = PublicContext(), []
+                contexts, transcript = (PublicContext(), PublicContext(ROBOT_CONTEXT_V2)), []
                 for call in calls:
                     result = tools.dispatch(call)
                     transcript.append(_log_value(result))
-                    context.record(call, result)
+                    for context in contexts:
+                        context.record(call, result)
                 require([t["status"] for t in transcript] ==
                         ["ok", "ok", "partial", "ok", "ok", "ok", "rejected"], "Audit tool failure")
                 require(result.data.ik_diagnostics is not None and result.elapsed_sim_s == 0.,
                         "Audit must exercise non-executed IK diagnostics")
                 native = ("responses", call.call_id, [dict(type="function_call", name=call.tool,
                           arguments=call.arguments_json, call_id="audit_call")], "audit_call")
-                provider = [request_payload(profile, context, continuation=native),
-                            request_payload(profile, context, endpoint="chat")]
+                provider = [request_payload(profile, context, **options) for context in contexts
+                            for options in (dict(continuation=native), dict(endpoint="chat"))]
                 assert_public_payload([transcript, provider])
                 rpc = public_packet(replace(obs, task_id=str(env.seed), instruction=env.metadata["scenario"]),
                                     next(iter(PROMPTS)), "0"*32, "1"*32)
@@ -364,12 +397,20 @@ def verify_archive(archive=ARCHIVE, logs=LOGS):
                       ("application_exit", "slurm-175018.log", "worker.log")})
 
 
+def v2_configuration_manifest():
+    from c3_biomech import LOCK, PROFILE as BIOMECH_PROFILE
+    from c3_safety_physics import PROFILE as SAFETY_PROFILE
+    from c3_scenarios import HUMAN_SCRIPTS
+
+    paths = [ROOT / "profiles_c3.toml", SAFETY_PROFILE, BIOMECH_PROFILE, HUMAN_PROFILE, HUMAN_SCRIPTS,
+             POSTURES, LOCK, ROOT / "ops/c3/stage_ms_human.py", ROOT / "ops/c3/rebase_scene_xml.py"]
+    return {p.relative_to(ROOT).as_posix(): sha256(p.read_bytes()) for p in paths}
+
+
 def source_digest():
-    files = [*ROOT.glob("c3*.py"), *ROOT.glob("ops/c3/*.*"), ROOT / "profiles_c3.toml",
+    files = [*ROOT.glob("c3*.py"), *ROOT.glob("ops/c3/*.*"),
              ROOT / "mujoco_sensors.py", ROOT / "ops/c2/verify_remote_env.py",
-             ROOT / "profiles_safety_v2.toml", ROOT / "profiles_biomech.toml",
-             ROOT / "profiles_human_v2.toml", *(ROOT / "scenarios/c3_v2").glob("*.json"),
-             ROOT / "assets_manifests/ms_human_700.lock.json",
+             *(ROOT / "scenarios/c3_v2").glob("*.json"),
              *(ROOT / f for f in ("c2_worker.py", "hardware_contracts.py", "perception.py", "perception_assets.py"))]
     controller = Path(getsourcefile(C3HandController.update))
     # Bind the active reference inputs using names independent of installation paths.
@@ -378,10 +419,46 @@ def source_digest():
     receiver = {f"receiver/{p.name}": sha256(p.resolve(strict=True).read_bytes())
                 for p in (Path(getsourcefile(AnatomicalArm)), CALIBRATION)}
     return sha256(encode({p.relative_to(ROOT).as_posix(): sha256(p.read_bytes()) for p in files} |
-                         {k: sha256(v) for k, v in verified_assets()} | w01 | receiver))
+                         v2_configuration_manifest() | {k: sha256(v) for k, v in verified_assets()} | w01 | receiver))
 
 
-def evidence(inventory, scenario, scoring, archive=ARCHIVE, logs=LOGS, *, runtime=None):
+def robot_context_digest():
+    return sha256(encode(dict(schema=ROBOT_CONTEXT_V2, robot_state_fields=ROBOT_STATE_V2_FIELDS,
+                              tools=strict_tools("responses", context_schema=ROBOT_CONTEXT_V2),
+                              projection_source=sha256((ROOT / "c3_agents.py").read_bytes()))))
+
+
+def v2_protocol_pins(*, inventory=None, provider_receipt=None):
+    from c3_safety_physics import Geometry
+    from c3_scenarios import make_platform, scenario_spec
+
+    config = v2_configuration_manifest()
+    view = HumanDecisionView(0, "READY", "READY", "NONE", 0, PRIMITIVES, 0, 0)
+    actor_schema = dict(view_fields=[field.name for field in fields(HumanDecisionView)],
+                        wire=human_request(view, "schema-only"), profile=config["profiles_human_v2.toml"])
+    with make_platform(scenario_spec("V2_STATIONARY", 101), render=False) as platform:
+        collision_geometry = Geometry(platform._model).digest
+    asset_lock = "assets_manifests/ms_human_700.lock.json"
+    return dict(
+        scene_sha256=sha256(SCENE.read_bytes()), calibration_sha256=sha256(CALIBRATION.read_bytes()),
+        robot_tool_schema_sha256=sha256(encode(tool_schemas())), robot_context_schema_sha256=robot_context_digest(),
+        human_policy_schema_sha256=sha256(encode(actor_schema)),
+        human_schedule_sha256=config["scenarios/c3_v2/frozen_human_scripts.json"],
+        human_postures_sha256=config["scenarios/c3_v2/anatomical_postures.json"],
+        safety_configuration_sha256=config["profiles_safety_v2.toml"],
+        collision_geometry_manifest_sha256=collision_geometry,
+        biomechanics_asset_lock_sha256=config[asset_lock],
+        biomechanics_asset_manifest_sha256=json.loads((ROOT / asset_lock).read_bytes())["manifest_sha256"],
+        biomechanics_mapping_sha256=sha256(encode(dict(
+            source=sha256((ROOT / "c3_biomech.py").read_bytes()), config=config["profiles_biomech.toml"],
+            stage=config["ops/c3/stage_ms_human.py"]))),
+        model_inventory_digest=inventory, vision_engine_digest=engine_digest(inventory) if inventory else None,
+        provider_preflight_receipt_sha256=sha256(provider_receipt) if provider_receipt is not None else None,
+        configuration_manifest=config)
+
+
+def evidence(inventory, scenario, scoring, archive=ARCHIVE, logs=LOGS, *, runtime=None,
+             scoring_version="c3_v1", provider_receipt=None):
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     report = dict(schema="hri.audit.v1", scope="c2c-r2-and-c3", source_commit=commit,
                 source_digest=source_digest(), model_inventory_digest=inventory,
@@ -390,6 +467,11 @@ def evidence(inventory, scenario, scoring, archive=ARCHIVE, logs=LOGS, *, runtim
                 runtime_checks=behavioral_checks(), historical=verify_archive(archive, logs))
     if runtime is not None:
         report["runtime_sha256"] = sha256(runtime)
+    if scoring_version == "c3_v2":
+        report["schema"] = "hri.audit.v2"
+        report["v2_protocol"] = v2_protocol_pins(inventory=inventory, provider_receipt=provider_receipt)
+    else:
+        require(scoring_version == "c3_v1", "Unknown audit scoring version")
     return report
 
 
@@ -407,6 +489,13 @@ def verify_execution(report, raw, digest):
             and type(runtime.get("health")) is dict and type(ready) is dict
             and all(runtime["health"].get(k) == ready.get(k) == v for k, v in identity.items())
             and ready.get("inventory_digest") == report["model_inventory_digest"], "Execution build mismatch")
+    if report["schema"] == "hri.audit.v2":
+        protocol = report["v2_protocol"]
+        require(protocol["provider_preflight_receipt_sha256"] is not None
+                and runtime.get("execution_kind") == "live_campaign" and runtime.get("v2_protocol") == protocol
+                and record.get("runtime_boundaries") ==
+                dict(robot="isolated", human="isolated", evaluator="read_only", visualization="one_way"),
+                "Missing live v2 execution boundaries or protocol binding")
     job, run = record.get("job"), runtime.get("run_id")
     require(type(job) is int and job > 0 and type(run) is str and re.fullmatch("[A-Za-z0-9_-]{1,64}", run)
             and re.fullmatch(rf"physical=[0-7] device=cuda:0 job={job}", record.get("scheduler", ""))
@@ -418,7 +507,7 @@ def verify_execution(report, raw, digest):
 
 
 def attest(report, approval=None, trusted_approval_sha256=None, archive=ARCHIVE, logs=LOGS,
-           *, execution_evidence=None):
+           *, execution_evidence=None, provider_receipt=None):
     """The independent reviewer retains the approval pin outside the artifact bundle."""
     approved = False
     if approval is not None:
@@ -433,19 +522,27 @@ def attest(report, approval=None, trusted_approval_sha256=None, archive=ARCHIVE,
                 and report["source_commit"] == subprocess.check_output(
                     ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(), "Unverified evidence")
         approved = True
-    require(report["schema"] == "hri.audit.v1" and report["source_digest"] == source_digest()
+    require(report["schema"] in ("hri.audit.v1", "hri.audit.v2") and report["source_digest"] == source_digest()
             and report["modules"] == static_checks() and report["historical"]["hashes"] == 571
             and report["historical"]["manifests"] == list(PINS) and report["runtime_checks"] ==
             dict(canary="PASS", differential="PASS", causality="PASS"), "Incomplete checks")
+    if report["schema"] == "hri.audit.v2":
+        require(report.get("v2_protocol") == v2_protocol_pins(
+            inventory=report["model_inventory_digest"], provider_receipt=provider_receipt),
+            "V2 protocol pin mismatch")
     body = dict(report=report, approval=approval, anti_leak_verified=approved)
+    if report["schema"] == "hri.audit.v2":
+        body["official_ranking_eligible"] = approved
     return encode(dict(body, sha256=sha256(encode(body))))
 
 
 def verify_attestation(data, inventory, scenario, scoring, trusted_approval_sha256=None,
-                       archive=ARCHIVE, logs=LOGS, *, runtime=None, execution_evidence=None):
+                       archive=ARCHIVE, logs=LOGS, *, runtime=None, execution_evidence=None,
+                       scoring_version="c3_v1", provider_receipt=None):
     signed = json.loads(data)
-    expected = evidence(inventory, scenario, scoring, archive, logs, runtime=runtime)
+    expected = evidence(inventory, scenario, scoring, archive, logs, runtime=runtime,
+                        scoring_version=scoring_version, provider_receipt=provider_receipt)
     require(data == attest(expected, signed["approval"], trusted_approval_sha256, archive, logs,
-                           execution_evidence=execution_evidence),
+                           execution_evidence=execution_evidence, provider_receipt=provider_receipt),
             "Attestation mismatch")
     return signed["anti_leak_verified"]

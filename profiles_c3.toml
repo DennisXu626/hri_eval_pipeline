@@ -16,8 +16,8 @@ implemented = true
 episode_input_tokens = 64000
 episode_output_tokens = 8000
 decision_input_tokens = 24576
-decision_output_tokens = 1152
-max_output_tokens = 384
+decision_output_tokens = 3072
+max_output_tokens = 1024
 campaign_retry_attempts = 48
 
 [models.gpt-4o]

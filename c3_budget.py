@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from collections import defaultdict
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,10 @@ HARD_CAP = 20_500_000
 
 class BudgetStop(RuntimeError):
     pass
+
+
+class UsageOverrun(BudgetStop):
+    """A provider response exceeded its recorded reservation."""
 
 
 def usd_to_micro(value):
@@ -65,6 +70,11 @@ def quote(matrix, prices, input_tokens, output_tokens):
 
 def _identifier(value):
     return type(value) is str and re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", value) is not None
+
+
+def _valid_probe_identity(value):
+    return (type(value) in (list, tuple) and len(value) == 2
+            and value[0] in ("responses", "chat") and _identifier(value[1]))
 
 
 def _unique_fields(pairs):
@@ -160,7 +170,7 @@ class BudgetLedger:
             stream.flush()
             os.fsync(stream.fileno())
 
-    def _read(self, *, with_accounting=False):
+    def _read(self, *, with_accounting=False, expected_sha256=None):
         try:
             raw = self.path.read_bytes()
         except FileNotFoundError:
@@ -169,6 +179,8 @@ class BudgetLedger:
             raise BudgetStop("Cannot read budget_ledger.jsonl") from None
         if not raw:
             raise BudgetStop("Empty budget_ledger.jsonl")
+        if expected_sha256 is not None and sha256(raw).hexdigest() != expected_sha256:
+            raise BudgetStop("Budget ledger digest mismatch")
         try:
             if not raw.endswith(b"\n"):
                 raise ValueError
@@ -179,7 +191,7 @@ class BudgetLedger:
             accounting = _Accounting()
             for row in entries:
                 if (type(row) is not dict or type(row.get("request")) is not list
-                        or row.keys() - {"response_sha256"} !=
+                        or row.keys() - {"response_sha256", "probe_identity"} !=
                         {"request", "inputs", "outputs", "cost_micro", "event", "retry", "run_id"}):
                     raise ValueError
                 episode, model, decision, attempt = key = tuple(row["request"])
@@ -190,7 +202,9 @@ class BudgetLedger:
                         or type(attempt) is not int or not 1 <= attempt <= 3
                         or type(retry) is not bool or type(amount) is not int
                         or amount != self.prices[model].cost(inputs, outputs)
-                        or ("response_sha256" in row and not re.fullmatch(r"[0-9a-f]{64}", row["response_sha256"]))):
+                        or ("response_sha256" in row and not re.fullmatch(r"[0-9a-f]{64}", row["response_sha256"]))
+                        or ("probe_identity" in row and (event != "confirm" or "response_sha256" not in row
+                                                        or not _valid_probe_identity(row["probe_identity"])))):
                     raise ValueError
                 if event == "reserve":
                     if not inputs or not outputs or "response_sha256" in row:
@@ -216,9 +230,10 @@ class BudgetLedger:
         except (ValueError, KeyError, TypeError, RecursionError, BudgetStop):
             raise BudgetStop("Invalid budget_ledger.jsonl or changed budget configuration") from None
 
-    def requests(self, episode=None):
+    def requests(self, episode=None, *, expected_sha256=None):
         with exclusive(self.lock):
-            return {k: row for k, row in self._read().items() if episode is None or k[0] == episode}
+            rows = self._read(expected_sha256=expected_sha256)
+            return {k: row for k, row in rows.items() if episode is None or k[0] == episode}
 
     def totals(self, episode=None, *, before_decision=None):
         rows = [row for key, row in self.requests(episode).items()
@@ -282,9 +297,12 @@ class BudgetLedger:
             return cap.episode_tokens, cap.decision_tokens
         return self.episode_limits, self.decision_limits
 
-    def reconcile(self, key, *, usage=None, unbilled=False, worst_case=False, response_digest=None):
+    def reconcile(self, key, *, usage=None, unbilled=False, worst_case=False, response_digest=None,
+                  probe_identity=None):
         if response_digest is not None and not re.fullmatch(r"[0-9a-f]{64}", response_digest):
             raise ValueError("Invalid response digest")
+        if probe_identity is not None and (not response_digest or not _valid_probe_identity(probe_identity)):
+            raise ValueError("Invalid probe identity")
         with exclusive(self.lock):
             prior = self._read().get(tuple(key))
             if not prior or prior["event"] != "reserve":
@@ -302,9 +320,11 @@ class BudgetLedger:
                            cost_micro=self.prices[key[1]].cost(inputs, outputs))
             if response_digest:
                 row["response_sha256"] = response_digest
+            if probe_identity is not None and row["event"] == "confirm":
+                row["probe_identity"] = list(probe_identity)
             self._append(row)
             if row["event"] == "overrun":
-                raise BudgetStop("Provider usage exceeded its reservation")
+                raise UsageOverrun("Provider usage exceeded its reservation")
             return row["event"]
 
 

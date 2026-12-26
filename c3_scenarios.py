@@ -112,11 +112,20 @@ def make_platform(spec, *, scene=SCENE, render=True, human_policy=None):
     xml = transformed_scene(Path(scene).read_bytes(), spec)
     if spec.name in V2_SCENARIOS:
         script = frozen_human_script(spec.name, spec.seed) if human_policy is None else None
-        return C3MuJoCo(scene, seed=spec.seed, render=render, scene_xml=xml,
-                        human_script=script, human_policy=human_policy)
+        platform = C3MuJoCo(scene, seed=spec.seed, render=render, scene_xml=xml,
+                            human_script=script, human_policy=human_policy)
+        require_head_stereo(platform)
+        return platform
     if human_policy is not None:
         raise ValueError("Independent human policies require a v2 scenario")
     return C3MuJoCo(scene, seed=spec.seed, render=render, receiver_plan=spec.receiver, scene_xml=xml)
+
+
+def require_head_stereo(platform):
+    model = platform._model
+    if {model.camera(i).name for i in range(model.ncam)} != set(HEAD) or model.ncam != len(HEAD):
+        platform.close()
+        raise ValueError("The v2 agent-serving scene must compile with exactly the two head cameras")
 
 
 class BaselineReceiverHook:

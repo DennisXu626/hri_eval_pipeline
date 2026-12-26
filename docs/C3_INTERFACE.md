@@ -36,3 +36,13 @@ Motion preflights Cartesian waypoints with robot-only IK, joint ranges, a base-f
 `ci_mock` supplies synthetic depth and optional test-fixture object estimates. `ci_sgbm` returns calibrated stereo with unavailable depth and pose. Both have `evaluation_allowed=false`. `c2c_gpu` is a reserved profile which cannot be instantiated by the C3a runner.
 
 Level 1 dispatches one call per turn. A future isolated Level-2 worker can use the same closed JSON envelope, binary attachments and central budget path over RPC, with no model objects, file paths or native handles across the boundary. C3a does not execute submitted Python.
+
+## V2 provider projection
+
+`--scoring-version c3_v2` selects `hri.robot_context.v2` for the robot LLM. The default provider projection retains its v1 fields. The wire tool envelope and head capture contract remain `hri.atomic.v1`.
+
+The v2 `get_robot_state` channel contains only `wrist_poses`, `palm_poses`, `pad_wrenches`, `pad_sample_s`, and `recent_wrench_summary`. FK and motion control continue to use the trusted encoder packet. Tool arguments and achieved motion stay available through action results. Stereo and visual estimates retain their capture time, source, age, and continuity checks. At startup the pad observation is empty until the first delayed sample arrives.
+
+All four robot tiers use the same projection and tool descriptions. V2 requires a preflight receipt for that context schema. Live receipt validation binds the exact source and context digest before budget reservation. Provider failures record allowlisted categories in episode diagnostics, with HTTP and response status when available. Vision cleanup has a separate diagnostic field.
+
+See the benchmark controls and evidence requirements in [C3 v2 protocol](C3_V2_PROTOCOL.md).

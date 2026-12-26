@@ -55,7 +55,8 @@ class AgentBudgetTests(unittest.TestCase):
         self.models, self.prices, self.budget = model_config()
 
     def ledger(self, **kwargs):
-        settings = dict(ceiling=HARD_CAP, decision_inputs=40_000, decision_outputs=1152, retry_limit=10)
+        settings = dict(ceiling=HARD_CAP, decision_inputs=40_000,
+                        decision_outputs=self.budget["decision_output_tokens"], retry_limit=10)
         settings.update(kwargs)
         return BudgetLedger(self.root / "ledger.jsonl", run_id="test", prices=self.prices, **settings)
 
@@ -423,6 +424,9 @@ class AgentBudgetTests(unittest.TestCase):
             with self.assertRaisesRegex(ProviderFailure, "^"+code+"$") as caught:
                 transport("responses", {})
             self.assertIsNone(caught.exception.__context__)
+            diagnostic = caught.exception.diagnostic(stage="transport")
+            self.assertEqual((diagnostic["http_status"], diagnostic["exception_class"]), (status, "HTTPError"))
+            self.assertNotIn(canary, packed(diagnostic))
         opener.open.side_effect = HTTPError("https://api.openai.com/v1/responses", 429, canary, {},
                                             BytesIO(b'{"error":{"code":"insufficient_quota"}}'))
         with self.assertRaisesRegex(ProviderFailure, "^quota$"):
@@ -746,8 +750,10 @@ class AgentBudgetTests(unittest.TestCase):
         self.assertEqual(row["probes"], ["text_tool", "image_tool"])
         self.assertEqual(row["probe_diagnostics"], {
             "text_tool": [],
-            "image_tool": [dict(attempt=1, stage="parse", reason="prompt_asset_mismatch", tool_name="locate_object")],
-            "tool_result": [dict(attempt=1, stage="parse", reason="argument_schema")],
+            "image_tool": [dict(attempt=1, stage="parse", reason="prompt_asset_mismatch", tool_name="locate_object",
+                                exception_class="ProviderFailure", response_status="completed")],
+            "tool_result": [dict(attempt=1, stage="parse", reason="argument_schema",
+                                 exception_class="ProviderFailure", response_status="completed")],
         })
         self.assertEqual(len(wire.requests), 5)
         self.assertEqual(receipt["spend_micro"], 1800)

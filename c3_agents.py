@@ -15,7 +15,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from PIL import Image
 
-from c3_budget import Price
+from c3_budget import Price, UsageOverrun
 from c3_client_results import ClientAtomicResult, ClientMotionResult, IKDiagnostics, ToolAllowance, VisionCapture
 from c3_contracts import (AtomicCall, AtomicResult, BaseMotionResult, HandResult, HumanHandResult,
                           MotionResult, ObjectResult, RGBDResult, RobotStateResult, WaitResult, tool_schemas)
@@ -75,15 +75,20 @@ RESULT_TYPES = dict(zip(tool_schemas(), ((RGBDResult,), (ObjectResult,), (HumanH
                                         (BaseMotionResult,)), strict=True))
 READ_CHANNELS = {"observe_rgbd": "stereo", "locate_object": "object",
                  "locate_human_hand": "receiving_hand", "get_robot_state": "robot"}
+ROBOT_CONTEXT_V2 = "hri.robot_context.v2"
+ROBOT_STATE_V2_FIELDS = ("wrist_poses", "palm_poses", "pad_wrenches", "pad_sample_s", "recent_wrench_summary")
+STATE_V2_DESCRIPTION = "Read-only achieved palm/wrist poses and delayed ten-pad fingertip wrenches."
 
 
 def packed(value):
     return json.dumps(value, ensure_ascii=True, sort_keys=True, allow_nan=False, separators=(",", ":"))
 
 
-def strict_tools(endpoint):
+def strict_tools(endpoint, *, context_schema=None):
     tools = []
     for (name, parameters), description in zip(tool_schemas().items(), DESCRIPTIONS, strict=True):
+        if name == "get_robot_state" and context_schema == ROBOT_CONTEXT_V2:
+            description = STATE_V2_DESCRIPTION
         function = dict(name=name, description=description, parameters=parameters, strict=True)
         tools.append(dict(type="function", **function) if endpoint == "responses"
                      else dict(type="function", function=function))
@@ -116,19 +121,21 @@ def _image_url(canvas):
     return "data:image/png;base64," + base64.b64encode(stream.getvalue()).decode("ascii")
 
 
-def _result(result, capture):
+def _result(result, capture, context_schema=None):
     data = result.data
     if type(data) is RGBDResult:
         data = dict(baseline_m=data.baseline_m, depth_source=data.depth_source)
     elif type(data) is RobotStateResult:
         # The fixed ordering and base frame are documented once with the controls.
-        joints = data.joints
-        data = dict(joints=dict(position_rad=_plain(joints.position_rad),
-                                velocity_rad_s=_plain(joints.velocity_rad_s), torque_nm=_plain(joints.torque_nm)),
-                    wrist_poses=_plain(data.wrist_poses), palm_poses=_plain(data.palm_poses),
+        state = data
+        data = dict(wrist_poses=_plain(state.wrist_poses), palm_poses=_plain(state.palm_poses),
                     pad_wrenches=[_plain((PADS.index(w.pad), w.timestamp_s, *w.force_n, *w.torque_nm,
-                                          w.saturated)) for w in data.pad_wrenches],
-                    pad_sample_s=data.pad_sample_s, recent_wrench_summary=_plain(data.recent_wrench_summary))
+                                          w.saturated)) for w in state.pad_wrenches],
+                    pad_sample_s=state.pad_sample_s, recent_wrench_summary=_plain(state.recent_wrench_summary))
+        if context_schema is None:
+            joints = state.joints
+            data["joints"] = dict(position_rad=_plain(joints.position_rad),
+                                  velocity_rad_s=_plain(joints.velocity_rad_s), torque_nm=_plain(joints.torque_nm))
         for pose in data["wrist_poses"] + data["palm_poses"]:
             del pose["frame_id"]
     else:
@@ -145,7 +152,10 @@ def _result(result, capture):
 
 
 class PublicContext:
-    def __init__(self):
+    def __init__(self, context_schema=None):
+        if context_schema not in (None, ROBOT_CONTEXT_V2):
+            raise ValueError("Unknown robot context schema")
+        self.context_schema = context_schema
         self.image = None
         self.observations = {}
         self.last_call_id = None
@@ -168,7 +178,7 @@ class PublicContext:
                 or (type(result.data) is ClientMotionResult
                     and type(result.data.ik_diagnostics) not in (IKDiagnostics, type(None)))):
             raise TypeError("Unexpected atomic result metadata")
-        view = _result(result, capture)
+        view = _result(result, capture, self.context_schema)
         channel = READ_CHANNELS.get(call.tool, "last_action")
         prior = self.observations.get(channel)
         if type(result.data) is RGBDResult and (prior is None or prior["frame_id"] != view["frame_id"]):
@@ -200,6 +210,8 @@ class PublicContext:
                 view = dict(view, prior_tick=True)
             observations[channel] = view
         summary = dict(sim_s=self.sim_s, observations=observations)
+        if self.context_schema is not None:
+            summary["schema"] = self.context_schema
         if self.remaining is not None or input_tokens_remaining is not None:
             summary["remaining"] = dict(self.remaining or {})
             if input_tokens_remaining is not None:
@@ -217,7 +229,7 @@ class ModelProfile:
     reasoning: str | None = None
     endpoint: str = "responses"
     chat_fallback: bool = False
-    max_output: int = 384
+    max_output: int = 1024
     snapshots: tuple[str, ...] = ()
     price: Price | None = None
 
@@ -248,8 +260,13 @@ def request_payload(profile, context, *, continuation=None, recovery=False, endp
     native = bool(context.last_call_id and continuation and continuation[0] == endpoint
                   and continuation[1] == context.last_call_id)
     prompt = context.prefix(recovery=recovery, native=native, input_tokens_remaining=input_tokens_remaining)
-    instructions = TASK_INSTRUCTION + "\n" + HARDWARE
-    body = dict(model=profile.name, tools=strict_tools(endpoint), parallel_tool_calls=False,
+    hardware = HARDWARE
+    if context.context_schema == ROBOT_CONTEXT_V2:
+        hardware = HARDWARE.split("Joint arrays list", 1)[0] + (
+            "Wrist/palm " + HARDWARE.split("Wrist/palm ", 1)[1])
+    instructions = TASK_INSTRUCTION + "\n" + hardware
+    body = dict(model=profile.name, tools=strict_tools(endpoint, context_schema=context.context_schema),
+                parallel_tool_calls=False,
                 tool_choice="required", store=False, service_tier="default")
     if endpoint == "responses":
         content = [dict(type="input_text", text=prompt)]
@@ -292,12 +309,46 @@ class ProviderFailure(RuntimeError):
     PARSE_REASONS = {"response_status", "output_shape", "call_count", "call_id", "argument_json",
                      "argument_schema", "quaternion_norm", "prompt_asset_mismatch"}
 
-    def __init__(self, code, retry_after=None, *, reason=None, tool_name=None):
+    EXCEPTION_CLASSES = {"ProviderFailure", "HTTPError", "URLError", "TimeoutError", "ConnectionError",
+                         "ConnectionResetError", "OSError", "ValueError", "JSONDecodeError", "TypeError",
+                         "UnicodeDecodeError", "RecursionError", "Exception", "UsageOverrun"}
+
+    def __init__(self, code, retry_after=None, *, reason=None, tool_name=None,
+                 http_status=None, exception_class="ProviderFailure"):
         self.code = code if code in self.CODES else "ambiguous"
         self.retry_after = retry_after
         self.reason = reason if type(reason) is str and reason in self.PARSE_REASONS else self.code
         self.tool_name = tool_name if type(tool_name) is str and tool_name in RESULT_TYPES else None
+        self.http_status = http_status if type(http_status) is int and 100 <= http_status <= 599 else None
+        self.exception_class = exception_class if exception_class in self.EXCEPTION_CLASSES else "Exception"
         super().__init__(self.code)
+
+    def diagnostic(self, *, stage, attempt=None, reply=None, endpoint=None, http_status=None):
+        row = dict(stage=stage, reason=self.reason, exception_class=self.exception_class)
+        if attempt is not None:
+            row["attempt"] = attempt
+        status_code = self.http_status if self.http_status is not None else http_status
+        if type(status_code) is int and 100 <= status_code <= 599:
+            row["http_status"] = status_code
+        if self.tool_name is not None:
+            row["tool_name"] = self.tool_name
+        if type(reply) is dict:
+            status, reason = reply.get("status"), None
+            details = reply.get("incomplete_details")
+            if type(details) is dict:
+                reason = details.get("reason")
+            if endpoint == "chat":
+                choices = reply.get("choices")
+                status = choices[0].get("finish_reason") if (type(choices) is list and choices and
+                                                            type(choices[0]) is dict) else None
+                reason = "max_output_tokens" if status == "length" else None
+            if status is not None:
+                row["response_status"] = status if status in (
+                    "completed", "incomplete", "failed", "cancelled", "queued", "in_progress",
+                    "tool_calls", "stop", "length", "content_filter", "function_call") else "other"
+            if reason is not None:
+                row["incomplete_reason"] = reason if reason in ("max_output_tokens", "content_filter") else "other"
+        return row
 
 
 def _retry_delay(header):
@@ -319,8 +370,8 @@ def _decode(raw):
             raise ValueError
         packed(value)  # Reject non-finite values and excessive nesting before reconciliation.
         return value
-    except (UnicodeError, ValueError, RecursionError):
-        raise ProviderFailure("ambiguous") from None
+    except (UnicodeError, ValueError, RecursionError) as exc:
+        raise ProviderFailure("ambiguous", exception_class=type(exc).__name__) from None
 
 
 class OpenAITransport:
@@ -328,8 +379,10 @@ class OpenAITransport:
         self._resolve = credential_resolver
         self._opener = build_opener(ProxyHandler(), redirect_handler())
         self.timeout = timeout
+        self.last_http_status = None
 
     def __call__(self, endpoint, payload):
+        self.last_http_status = None
         if endpoint not in ROUTES or (endpoint == "models") != (payload is None):
             raise ProviderFailure("configuration")
         request = None
@@ -347,6 +400,7 @@ class OpenAITransport:
         failure = None
         try:
             with self._opener.open(request, timeout=self.timeout) as response:
+                self.last_http_status = response.status
                 value = _decode(response.read(MAX_REPLY+1))
                 # Reject any echoed credential, including characters escaped in JSON.
                 decoded_text = json.dumps(value, ensure_ascii=False)
@@ -354,6 +408,7 @@ class OpenAITransport:
                     raise ProviderFailure("ambiguous")
                 return value
         except HTTPError as exc:
+            http_status = exc.code
             status = exc.code
             retry_after = _retry_delay(exc.headers.get("Retry-After")) if exc.headers else None
             try:
@@ -366,23 +421,24 @@ class OpenAITransport:
             finally:
                 exc.close()
             if status == 404:
-                failure = ProviderFailure("denied")
+                code = "denied"
             elif status in (405, 501):
-                failure = ProviderFailure("endpoint_unsupported")
+                code = "endpoint_unsupported"
             elif status == 429:
-                failure = ProviderFailure("rate_limit", retry_after)
+                code = "rate_limit"
             elif status in (500, 502, 503, 504):
-                failure = ProviderFailure("unavailable", retry_after)
+                code = "unavailable"
             else:
-                failure = ProviderFailure({401: "authentication", 403: "denied", 402: "quota"}.get(status, "schema"))
+                code = {401: "authentication", 403: "denied", 402: "quota"}.get(status, "schema")
+            failure = ProviderFailure(code, retry_after, http_status=http_status, exception_class="HTTPError")
         except URLError as exc:
             reason = exc.reason
             retryable = isinstance(reason, (ConnectionRefusedError, gaierror))
-            failure = ProviderFailure("pre_submit" if retryable else "ambiguous")
+            failure = ProviderFailure("pre_submit" if retryable else "ambiguous", exception_class="URLError")
         except ProviderFailure as exc:
-            failure = ProviderFailure(exc.code)
-        except Exception:
-            failure = ProviderFailure("ambiguous")
+            failure = exc
+        except Exception as exc:
+            failure = ProviderFailure("ambiguous", exception_class=type(exc).__name__)
         raise failure
 
 
@@ -473,14 +529,15 @@ class ProviderCircuit:
 
 
 class OpenAIC3Agent:
-    def __init__(self, profile, transport, ledger, episode, *, circuit=None, wait=sleep, resolved=None):
+    def __init__(self, profile, transport, ledger, episode, *, circuit=None, wait=sleep, resolved=None,
+                 context_schema=None):
         profile.verify_price(ledger.prices.get(profile.name))
         if resolved is not None and not profile.permits(resolved):
             raise ValueError("Resolved provider model does not match the requested tier")
         self.profile, self.transport, self.ledger, self.episode = profile, transport, ledger, episode
         self.circuit = circuit or ProviderCircuit()
         self.wait = wait
-        self.context = PublicContext()
+        self.context = PublicContext(context_schema)
         self.continuation = None
         self.endpoint = profile.endpoint
         self.recovery_used = False
@@ -489,7 +546,9 @@ class OpenAIC3Agent:
     def record(self, call, result):
         self.context.record(call, result)
 
-    def decide(self, turn, previous=None, *, deadline=None, now=None, diagnostics=None):
+    def decide(self, turn, previous=None, *, deadline=None, now=None, diagnostics=None, preflight_probe=False):
+        report_failure = diagnostics if callable(diagnostics) else (
+            diagnostics.append if diagnostics is not None else None)
         recovery = False
         self.circuit.check()
         for attempt in range(1, 4):
@@ -508,13 +567,17 @@ class OpenAIC3Agent:
             failure = None
             try:
                 reply = self.transport(self.endpoint, payload)
+                if type(reply) is not dict:
+                    raise ProviderFailure("ambiguous", reason="output_shape")
+                response_digest = sha256(packed(reply).encode()).hexdigest()
             except ProviderFailure as exc:
-                failure = ProviderFailure(exc.code, exc.retry_after)
-            except Exception:
-                failure = ProviderFailure("ambiguous")
+                failure = exc
+            except Exception as exc:
+                failure = ProviderFailure("ambiguous", exception_class=type(exc).__name__)
+            http_status = self.transport.last_http_status if isinstance(self.transport, OpenAITransport) else None
             if failure:
-                if diagnostics is not None:
-                    diagnostics.append(dict(attempt=attempt, stage="transport", reason=failure.code))
+                if report_failure is not None:
+                    report_failure(failure.diagnostic(attempt=attempt, stage="transport", http_status=http_status))
                 self.circuit.failures += 1
                 unbilled = failure.code in {"authentication", "denied", "schema", "quota", "pre_submit",
                                             "rate_limit", "configuration", "endpoint_unsupported"}
@@ -534,28 +597,52 @@ class OpenAIC3Agent:
                 self.wait(delay)
                 continue
             reported = reply.get("model")
-            response_digest = sha256(packed(reply).encode()).hexdigest()
             if (not self.profile.permits(reported) or reply.get("service_tier", "default") != "default"
                     or (self.resolved is not None and reported != self.resolved)):
-                if diagnostics is not None:
-                    diagnostics.append(dict(attempt=attempt, stage="accounting", reason="model_or_tier_mismatch"))
+                if report_failure is not None:
+                    diagnostic = ProviderFailure("schema").diagnostic(
+                        attempt=attempt, stage="accounting", reply=reply, endpoint=self.endpoint,
+                        http_status=http_status)
+                    report_failure(dict(diagnostic, reason="model_or_tier_mismatch"))
                 # The response tariff is unverified. Keep the reservation outstanding.
                 self.ledger.reconcile(key, response_digest=response_digest)
                 raise ProviderFailure("schema")
-            if self.ledger.reconcile(key, usage=_usage(reply, self.endpoint),
-                                     response_digest=response_digest) == "uncertain":
-                if diagnostics is not None:
-                    diagnostics.append(dict(attempt=attempt, stage="accounting", reason="usage_unverified"))
+            probe_result = parse_failure = None
+            probe_evidence = {}
+            if preflight_probe:
+                # A billed malformed reply must not qualify as a successful probe.
+                try:
+                    probe_result = parse_single(reply, self.endpoint, str(turn+1))
+                except ProviderFailure as exc:
+                    parse_failure = exc
+                else:
+                    probe_evidence["probe_identity"] = (self.endpoint, reported)
+            try:
+                accounting = self.ledger.reconcile(key, usage=_usage(reply, self.endpoint),
+                                                   response_digest=response_digest, **probe_evidence)
+            except UsageOverrun:
+                if report_failure is not None:
+                    diagnostic = ProviderFailure("ambiguous", exception_class="UsageOverrun").diagnostic(
+                        attempt=attempt, stage="accounting", reply=reply, endpoint=self.endpoint,
+                        http_status=http_status)
+                    report_failure(dict(diagnostic, reason="usage_overrun"))
+                raise
+            if accounting == "uncertain":
+                if report_failure is not None:
+                    diagnostic = ProviderFailure("ambiguous").diagnostic(
+                        attempt=attempt, stage="accounting", reply=reply, endpoint=self.endpoint,
+                        http_status=http_status)
+                    report_failure(dict(diagnostic, reason="usage_unverified"))
                 raise ProviderFailure("ambiguous")
             self.resolved = reported
             try:
-                call, self.continuation = parse_single(reply, self.endpoint, str(turn+1))
+                if parse_failure is not None:
+                    raise parse_failure
+                call, self.continuation = probe_result or parse_single(reply, self.endpoint, str(turn+1))
             except ProviderFailure as exc:
-                if diagnostics is not None:
-                    diagnostic = dict(attempt=attempt, stage="parse", reason=exc.reason)
-                    if exc.tool_name is not None:
-                        diagnostic["tool_name"] = exc.tool_name
-                    diagnostics.append(diagnostic)
+                if report_failure is not None:
+                    report_failure(exc.diagnostic(attempt=attempt, stage="parse", reply=reply,
+                                                  endpoint=self.endpoint, http_status=http_status))
                 self.circuit.failures += 1
                 if self.recovery_used or attempt == 3:
                     raise
@@ -595,9 +682,9 @@ class MockProviderTransport:
         return value
 
 
-def probe_contexts():
-    text = PublicContext()
-    image = PublicContext()
+def probe_contexts(context_schema=None):
+    text = PublicContext(context_schema)
+    image = PublicContext(context_schema)
     image.image = _image_url(Image.new("RGB", (64, 64), (48, 110, 137)))
     return text, image
 

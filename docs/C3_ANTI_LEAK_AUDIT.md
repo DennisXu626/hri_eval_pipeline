@@ -33,3 +33,13 @@ The runner compares two original RGB-D warm-ups and 20 reset/mixed encoder-FK re
 Review ten grasp probes including three nominal transport attempts. Check ≥9 anchors, FK median ≤5 mm, P95 ≤10 mm and ≤10°, no false propagation, visual recovery and three supported handovers. Missing samples cannot pass. Read the green reference and magenta estimate overlays only in the evaluator. The C3a receiver remains stationary. Record missing support honestly.
 
 The provisional side-pinch trace sampled thumb and index transverse force below 1 N and torque below 0.013 Nm at 400 ms intervals around lift. Development guards use 3 N, 0.04 Nm, a 0.35 load-share shift, a 0.20 rad encoder step and 14 mm pad-center proximity to CAD. Confidence decays with age. These limits require live validation. Stop before model evaluation if a scientific gate fails.
+
+## V2 execution evidence
+
+`c3_audit.DOMAINS` classifies every C3 module. Public robot code and the human policy can each reach their permitted accounting adapter. The private runner wires the domains together. The evaluator reads private physics and exposes no live policy feedback. The visualization domain is reserved for an independently reviewed, one-way renderer.
+
+Request `evidence(..., scoring_version="c3_v2", runtime=runtime_bytes, provider_receipt=receipt_bytes)` for the v2 report. The v2 manifest binds both robot schemas, the human schema, frozen schedules and postures, the safety configuration, the compiled collision inventory, the biomechanics mapping and asset lock, the pinned inventory and vision engine, and the exact provider receipt bytes. The external execution record and approval continue to bind the exact runtime bytes and scheduler identity.
+
+The independent reviewer checks that the runtime carries the identical v2 protocol, identifies a live campaign, and has documented robot and human process isolation, evaluator read-only access and one-way visualization. The external approval must pin the canonical execution record. Offline or mock evidence has both eligibility flags false. Campaign code cannot set either flag to true.
+
+For local verification, run the v2 isolation, attestation and resume tests with the pinned interpreter. These exercise the real public serializers, the human clock and anatomical targets, future tactile frames, all five trust domains, and tampered evidence. The external archive and actual isolated execution still require independent verification. See [C3 v2 protocol](C3_V2_PROTOCOL.md).
