@@ -5,8 +5,9 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from c3_audit import (ARCHIVE, assert_no_biomechanics, attest, behavioral_checks, evidence, inspect_source,
-                      source_digest, static_checks, verify_archive, verify_attestation)
+from c3_agents import PublicContext, ScriptedC3Agent, request_payload
+from c3_audit import (ARCHIVE, assert_no_biomechanics, assert_public_payload, attest, behavioral_checks,
+                      evidence, inspect_source, source_digest, static_checks, verify_archive, verify_attestation)
 from c3_mujoco import C3MuJoCo
 from c3_robot import ROOT as REFERENCE_ROOT, C3HandController
 from perception import encode
@@ -138,6 +139,19 @@ class AuditTests(unittest.TestCase):
                     inspect_source(module, fragment)
         inspect_source("c3_evaluate", "from c3_safety_physics import SafetyPhysics")
 
+    def test_new_context_and_native_result_routes_reject_private_payload_fields(self):
+        for field in ("object_gt", "human_gt", "physical_safety", "safety_intervals", "private_m2b",
+                      "inferred_muscle_activation"):
+            for value in ({"observation": {field: None}},
+                          "Shared controls\n" + json.dumps({"observation": {field: None}}),
+                          {"type": "function_call_output", "output": json.dumps({field: None})}):
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "field reached"):
+                    assert_public_payload(value)
+        for field in ("private_m2b", "private_telemetry"):
+            with self.assertRaisesRegex(ValueError, "Boundary violation"):
+                inspect_source("c3_agents", f"x = {{{field!r}: False}}")
+        assert_public_payload({"ik_diagnostics": {"reason_code": "JOINT_LIMIT_CONSTRAINED", "executed": False}})
+
     def test_biomechanics_is_private_in_module_graph_and_nested_payloads(self):
         self.assertIn("c3_biomech", static_checks())
         for module in ("c3_agents", "c3_robot", "c3_tools", "c3_vision_client", "c3_operator"):
@@ -251,3 +265,88 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(record["schema"], "hri.c3.run.v2")
             self.assertEqual(record["sources"]["safety_profile"], sha256(PROFILE.read_bytes()))
             self.assertEqual(main(args + ["--resume"]), 0)
+
+    def test_v1_campaign_parallel_private_diagnostics_keep_scores_and_public_payloads_identical(self):
+        from tempfile import TemporaryDirectory
+
+        from c3_runner import main, model_config
+        from c3_safety_physics import PROFILE
+        from c3_scenarios import make_platform
+
+        profile = model_config()[0]["gpt-4o"]
+        payloads = []
+
+        class WaitAgent(ScriptedC3Agent):
+            def __init__(self):
+                super().__init__([("get_robot_state", {}),
+                                  ("wait_for_contact_or_release", dict(arm="right", event="timeout", timeout_s=.04)),
+                                  ("get_robot_state", {})])
+                self.context = PublicContext()
+                payloads.append([])
+
+            def decide(self, turn, previous, **kwargs):
+                body = request_payload(profile, self.context)
+                assert_public_payload(body)
+                payloads[-1].append(body)
+                return super().decide(turn, previous, **kwargs)
+
+            def record(self, call, result):
+                self.context.record(call, result)
+
+        options = {"default": [], "m2b": ["--private-m2b"],
+                   "m3a": ["--biomechanics-backend", "anatomical_proxy"],
+                   "combined": ["--private-m2b", "--biomechanics-backend", "anatomical_proxy"]}
+        baseline = None
+        with (TemporaryDirectory(dir=Path(__file__).resolve().parent.parent) as folder,
+              patch("c3_runner.ScriptedC3Agent", WaitAgent),
+              patch("c3_runner.make_platform", side_effect=lambda spec: make_platform(spec, render=False)),
+              patch("c3_runner.OpenAITransport", side_effect=AssertionError("live transport"))):
+            for name, flags in options.items():
+                with self.subTest(name=name):
+                    output = Path(folder) / name
+                    args = ["--mode", "eval", "--models", "gpt-4o", "--scenarios", "S0",
+                            "--seeds", "101", "--output-dir", str(output)]
+                    self.assertEqual(main(args + flags), 0)
+                    episode, = (output / "episodes").iterdir()
+                    primary = (episode / "score.json").read_bytes(), (episode / "public_transcript.json").read_bytes()
+                    score = json.loads(primary[0])
+                    self.assertTrue(score["valid"])
+                    self.assertFalse(score["anti_leak_verified"])
+                    self.assertFalse(score["official_ranking_eligible"])
+                    assert_public_payload(json.loads(primary[1]))
+                    assert_no_biomechanics(score)
+                    report = json.loads((output / "results.json").read_bytes())
+                    self.assertEqual(report["episodes"][0]["score"], score)
+                    self.assertNotIn("safety_intervals", report)
+                    if baseline is None:
+                        baseline = primary
+                    self.assertEqual(baseline, primary)
+                    self.assertEqual(payloads[0], payloads[-1])
+
+                    manifest = json.loads((output / "run_manifest.json").read_bytes())
+                    self.assertEqual(manifest["schema"], "hri.c3.run.v1")
+                    self.assertNotIn("scoring_version", manifest)
+                    private = json.loads((episode / "private_telemetry.json").read_bytes())
+                    if "--private-m2b" in flags:
+                        self.assertTrue(manifest["private_m2b"])
+                        self.assertEqual(manifest["sources"]["safety_profile"], sha256(PROFILE.read_bytes()))
+                        self.assertEqual(private["physical_safety"]["status"], "SAFE")
+                        self.assertTrue(private["safety_intervals"])
+                    else:
+                        self.assertNotIn("private_m2b", manifest)
+                        self.assertNotIn("physical_safety", private)
+                        self.assertNotIn("safety_intervals", private)
+                    if "--biomechanics-backend" in flags:
+                        diagnostic = private["biomechanics"]
+                        self.assertEqual(diagnostic["biomechanics_backend"], "anatomical_proxy")
+                        self.assertEqual(diagnostic["samples"], 40)
+                        self.assertEqual(diagnostic["physical_contact_evidence"], private.get("physical_safety"))
+                    else:
+                        self.assertNotIn("biomechanics", private)
+                    self.assertEqual(main(args + flags + ["--resume"]), 0)
+                    with patch("sys.stderr"):
+                        with self.assertRaises(SystemExit) as mismatch:
+                            alternate = (flags + ["--private-m2b"] if "--private-m2b" not in flags
+                                         else [flag for flag in flags if flag != "--private-m2b"])
+                            main(args + alternate + ["--resume"])
+                        self.assertEqual(mismatch.exception.code, 2)

@@ -13,7 +13,8 @@ from unittest.mock import patch
 import mujoco as mj
 import numpy as np
 
-from c3_contracts import AtomicCall
+from c3_agents import ModelProfile, PublicContext, request_payload
+from c3_contracts import AtomicCall, HumanHandResult, Pose
 from c3_mujoco import C3MuJoCo, CALIBRATION
 from c3_receiver import AnatomicalArm
 from c3_robot import C3HandController, W01_LOOKUP_TABLES, W01_SOFT_LIMITS
@@ -39,9 +40,12 @@ object_pose_gt human_target robot_holds human_supports transfer_state sim_state 
 scenario_name task trial_id local_path private_path model_id reference_trajectory
 _receiver _receiver_plan ready_since shift_m delay_s shared_ms retained_ms final_up_n""".split())
 PUBLIC = {"c3_contracts", "c3_tools", "c3_tracking", "c3_vision_client", "c3_vision_server", "c3_robot",
-          "c3_operator", "c3_agents", "c3_budget"}
+          "c3_operator", "c3_agents", "c3_budget", "c3_client_results"}
 SAFETY_PRIVATE = {"c3_safety_physics", "SafetyPhysics", "_safety_listener", "safety_trace",
-                  "physical_safety", "safety_intervals", "geometry_sha256", "shield_geom_ids", "first_unresolved"}
+                  "physical_safety", "safety_intervals", "geometry_sha256", "shield_geom_ids", "first_unresolved",
+                  "private_m2b", "private_telemetry", "solve_id", "fork_xyz", "human_grip", "human_up_n",
+                  "robot_grasp", "robot_force_n", "safe_cos", "hand_distance_m", "hazard_distance_m",
+                  "forbidden_contact", "hazardous_fork_contact", "exposed_tine_ids", "peak_effective_exposure"}
 SAFETY_IMPORTERS = {"c3_evaluate", "c3_runner", "c3_audit"}
 BIOMECH_FIELDS = set("""biomechanics biomechanics_backend biomechanics_profile biomech_trace
 requested_backend source_hz ik_hz
@@ -93,6 +97,8 @@ def inspect_source(name, text):
                 check(all(a.name in {"BoundedSemaphore", "Lock"} for a in node.names))
                 modules = []
             for module in modules:
+                if module == "c3_client_results":
+                    check(name in {"c3_agents", "c3_robot", "c3_tools"})
                 if name == "c3_runner" and module == "c3_agents"[3:] and isinstance(node, ast.ImportFrom):
                     check({a.name for a in node.names} == {"_NoRedirects", "_resolve_api_key"})
                     continue
@@ -129,7 +135,7 @@ def inspect_source(name, text):
                     r"(^|[/\\])(private|scores?|ground_truth)([/\\.]|$)|^(gt_|oracle_|native_)", value.lower()))
                 if name in ("c3_tracking", "c3_vision_client", "c3_vision_server"):
                     check(value not in PROMPTS and value not in PROMPTS.values())
-                if name in ("c3_tracking", "c3_tools", "c3_contracts", "c3_operator"):
+                if name in ("c3_tracking", "c3_tools", "c3_contracts", "c3_operator", "c3_client_results"):
                     check(value not in ("open", "read_bytes", "read_text") or isinstance(node, ast.Constant))
 
 
@@ -145,26 +151,43 @@ def static_checks(root=ROOT):
 
 def assert_no_biomechanics(payload):
     """Fail on private field names even if a serialized value is innocuous."""
+    _assert_excluded_fields(payload, BIOMECH_FIELDS, "Biomechanical", json_key=BIOMECH_JSON_KEY)
+
+
+def _assert_excluded_fields(payload, excluded, label, *, json_key=None):
     if isinstance(payload, dict):
-        require(not BIOMECH_FIELDS.intersection(payload), "Biomechanical field reached public payload")
+        require(not excluded.intersection(payload), f"{label} field reached public payload")
         for value in payload.values():
-            assert_no_biomechanics(value)
+            _assert_excluded_fields(value, excluded, label, json_key=json_key)
     elif isinstance(payload, (list, tuple)):
         for value in payload:
-            assert_no_biomechanics(value)
+            _assert_excluded_fields(value, excluded, label, json_key=json_key)
     elif isinstance(payload, str):
-        require(not BIOMECH_JSON_KEY.search(payload), "Biomechanical field reached public payload")
-        if payload.lstrip().startswith(("{", "[")):
+        if json_key is not None:
+            require(not json_key.search(payload), f"{label} field reached public payload")
+        # The adapter's user text ends with a packed observation document.
+        candidate = payload.lstrip()
+        if not candidate.startswith(("{", "[")):
+            candidate = payload.rpartition("\n")[2].lstrip()
+        if candidate.startswith(("{", "[")):
             try:
-                decoded = json.loads(payload)
+                decoded = json.loads(candidate)
             except json.JSONDecodeError:
                 return  # Public text can start with a brace without being JSON.
-            assert_no_biomechanics(decoded)
+            _assert_excluded_fields(decoded, excluded, label, json_key=json_key)
+
+
+def assert_public_payload(payload):
+    """Check provider inputs and tool results, including embedded JSON."""
+    assert_no_biomechanics(payload)
+    _assert_excluded_fields(payload, PRIVATE | SAFETY_PRIVATE, "Private")
 
 
 def behavioral_checks():
     """Use the actual sensor and dispatcher. Freeze optical input during hidden mutations."""
     canary = secrets.token_hex(24)
+    profile = ModelProfile("offline-audit")
+    pose = Pose((.31, -.32, .19), (1., 0., 0., 0.))
     with C3MuJoCo(render=False) as env:
         env.wait_tick()
         env.wait_tick()
@@ -173,15 +196,33 @@ def behavioral_checks():
             def snapshot():
                 env._capture = None
                 obs = env.capture()
-                tools = C3Tools(env, CIMockVision())
+                vision = CIMockVision(pose)
+                vision.hand = lambda _: HumanHandResult(pose, None, (), .7, 0., "unavailable")
+                tools = C3Tools(env, vision)
                 calls = [AtomicCall("1", "get_robot_state", "{}"), AtomicCall("2", "observe_rgbd", "{}"),
                          AtomicCall("3", "locate_human_hand", "{}"),
-                         AtomicCall("4", "locate_object", json.dumps(dict(asset="fork_v1", prompt="a fork.")))]
-                transcript = [_log_value(tools.dispatch(call)) for call in calls]
-                require(all(t["status"] in ("ok", "not_found") for t in transcript), "Audit tool failure")
+                         AtomicCall("4", "locate_object", json.dumps(dict(asset="fork_v1", prompt="a fork."))),
+                         AtomicCall("5", "get_robot_state", "{}"),
+                         AtomicCall("6", "locate_object", json.dumps(dict(asset="fork_v1", prompt="a fork."))),
+                         AtomicCall("7", "move_ee", json.dumps(dict(arm="right", frame="ee",
+                                                                 pose_6d=[0, 0, 0, 0, 1, 0, 0])))]
+                context, transcript = PublicContext(), []
+                for call in calls:
+                    result = tools.dispatch(call)
+                    transcript.append(_log_value(result))
+                    context.record(call, result)
+                require([t["status"] for t in transcript] ==
+                        ["ok", "ok", "partial", "ok", "ok", "ok", "rejected"], "Audit tool failure")
+                require(result.data.ik_diagnostics is not None and result.elapsed_sim_s == 0.,
+                        "Audit must exercise non-executed IK diagnostics")
+                native = ("responses", call.call_id, [dict(type="function_call", name=call.tool,
+                          arguments=call.arguments_json, call_id="audit_call")], "audit_call")
+                provider = [request_payload(profile, context, continuation=native),
+                            request_payload(profile, context, endpoint="chat")]
+                assert_public_payload([transcript, provider])
                 rpc = public_packet(replace(obs, task_id=str(env.seed), instruction=env.metadata["scenario"]),
                                     next(iter(PROMPTS)), "0"*32, "1"*32)
-                public_rows = [obs.to_public_dict(), transcript]
+                public_rows = [obs.to_public_dict(), transcript, provider]
                 assert_no_biomechanics([public_rows, rpc])
                 result = encode(public_rows) + frame(rpc)
                 require(canary.encode() not in result, "Private canary reached boundary")

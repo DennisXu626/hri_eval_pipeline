@@ -5,10 +5,9 @@ from math import floor, hypot
 
 import numpy as np
 
-from c3_contracts import (
-    AtomicCall, AtomicError, AtomicResult, BaseMotionResult, HandResult, HumanHandResult,
-    MotionResult, ObjectResult, RGBDResult, RobotStateResult, VisualEstimate, WaitResult, WrenchSummary,
-)
+from c3_client_results import ClientAtomicResult, ClientMotionResult, IKDiagnostics, ToolAllowance, VisionCapture
+from c3_contracts import (AtomicCall, AtomicError, BaseMotionResult, HandResult, HumanHandResult,
+                          ObjectResult, RGBDResult, RobotStateResult, VisualEstimate, WaitResult, WrenchSummary)
 from c3_tracking import InHandTracker, geometry
 from c3_vision_client import PerceptionInfraFailure, VisionClient
 from c3_robot import matrix_from_pose, pose_error, pose_from_matrix
@@ -19,6 +18,7 @@ TOOL_LIMIT = 32
 CONTROL_S = .020
 SIM_TICK_LIMIT = 2200
 VISION_LIMIT = 12
+VISION_TOOLS = ("observe_rgbd", "locate_object", "locate_human_hand")
 
 
 class CIMockVision:
@@ -129,15 +129,16 @@ class C3Tools:
                     and call.call_id.isascii() and call.call_id.isprintable()):
                 call_id = call.call_id
             if self.calls >= self.tool_limit:
-                return AtomicResult(call_id, "budget_exhausted", now, 0., error=AtomicError("TOOL_BUDGET", False))
+                return ClientAtomicResult(call_id, "budget_exhausted", now, 0.,
+                                          error=AtomicError("TOOL_BUDGET", False))
             self.calls += 1
             if self._inactive:
-                return AtomicResult(call_id, "unavailable", now, 0., error=AtomicError("PHYSICS_FAULT", False))
+                return ClientAtomicResult(call_id, "unavailable", now, 0., error=AtomicError("PHYSICS_FAULT", False))
             if not call_id:
                 raise ValueError("Invalid call")
             args = call.arguments()
         except ValueError:
-            return AtomicResult(call_id, "rejected", now, 0., error=AtomicError("INVALID_CALL", True))
+            return ClientAtomicResult(call_id, "rejected", now, 0., error=AtomicError("INVALID_CALL", True))
         if self.tracker:
             asset = args.get("asset")
             if type(self.vision) is VisionClient and call.tool in ("observe_rgbd", "locate_human_hand"):
@@ -149,17 +150,25 @@ class C3Tools:
                 arm = self.tracker.arm
             self.tracker.select(arm, asset)
             self._sample()
+        vision_before = self.vision_updates
         try:
             status, data, error = self._handlers[call.tool](**args)
         except PerceptionInfraFailure:
             if self.tracker:
                 self.tracker.invalidate("infrastructure")
-            return AtomicResult(call_id, "unavailable", now, 0.,
-                                error=AtomicError("PERCEPTION_INFRA_FAILURE", False))
+            return ClientAtomicResult(call_id, "unavailable", now, 0.,
+                                      error=AtomicError("PERCEPTION_INFRA_FAILURE", False))
         if error and error.code == "PHYSICS_FAULT":
             self._inactive = True
-        return AtomicResult(call_id, status, self.platform.timestamp_s,
-                            (self.platform.ticks - start_tick) * CONTROL_S, data, error)
+        capture = None
+        if call.tool in VISION_TOOLS and data is not None:
+            capture = VisionCapture(f"stereo-{self._cache_tick}", self._capture.timestamp_s,
+                                    cached_same_tick=self.vision_updates == vision_before)
+        remaining = ToolAllowance(self.tool_limit - self.calls, self.vision_limit - self.vision_updates,
+                                  self._remaining_ticks * CONTROL_S)
+        return ClientAtomicResult(call_id, status, self.platform.timestamp_s,
+                                  (self.platform.ticks - start_tick) * CONTROL_S, data, error,
+                                  vision_capture=capture, remaining=remaining)
 
     def _vision_data(self, key, getter, asset=None):
         tick = self.platform.ticks
@@ -269,21 +278,24 @@ class C3Tools:
         joints = self.platform.joints()
         start = kinematics.palm(arm, joints.position_rad)
         if max(map(abs, pose_6d[:3])) > 2.:
-            return "rejected", None, AtomicError("WORKSPACE", True)
+            data = ClientMotionResult(None, pose_from_matrix(start), None, None, 0., "WORKSPACE",
+                                      IKDiagnostics("REQUEST_RANGE"))
+            return self._motion_status("WORKSPACE", data)
         target = matrix_from_pose(pose_6d)
         if frame == "ee":
             target = start @ target
-        stop, path = kinematics.cartesian_path(arm, start, target, joints)
+        stop, plan = kinematics.cartesian_path(arm, start, target, joints)
+        diagnostics = plan if stop is not None else None
         t0 = self.platform.ticks
         if stop is None:
-            stop = self.platform.run_arm(arm, path, self._remaining_ticks)
+            stop = self.platform.run_arm(arm, plan, self._remaining_ticks)
         achieved = kinematics.palm(arm, self.platform.joints().position_rad)
         dp, dr = pose_error(achieved, target)
         pe, re = hypot(*dp), hypot(*dr)
         if stop is None and (pe > .002 or re > np.deg2rad(1.2)):
             stop = "TRACKING_RESIDUAL"
-        data = MotionResult(pose_from_matrix(target), pose_from_matrix(achieved), pe, re,
-                            (self.platform.ticks - t0) * CONTROL_S, stop)
+        data = ClientMotionResult(pose_from_matrix(target), pose_from_matrix(achieved), pe, re,
+                                  (self.platform.ticks - t0) * CONTROL_S, stop, diagnostics)
         return self._motion_status(stop, data)
 
     def _set_hand(self, arm, command):

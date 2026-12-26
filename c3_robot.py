@@ -3,7 +3,7 @@
 import ast
 from dataclasses import dataclass
 from functools import cache
-from math import ceil
+from math import ceil, isfinite
 from types import MappingProxyType
 
 from hri_benchmark.hand_control import ROOT, SUFFIXES, W01Controller
@@ -11,6 +11,7 @@ from hri_benchmark.hand_control import ROOT, SUFFIXES, W01Controller
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from c3_client_results import IKDiagnostics
 from c3_contracts import Pose
 from hardware_contracts import ARMS, JOINTS, PADS, SIDES
 from mujoco_sensors import _fixed, hinge
@@ -56,6 +57,7 @@ class IKResult:
     joint_rad: tuple[float, ...] | None
     position_error_m: float
     rotation_error_rad: float
+    limiting_joints: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,14 +163,16 @@ class RobotKinematics:
                 room = np.where(posture > 0, hi - q[indices], q[indices] - lo)
                 scale = np.min((room - .02) / np.maximum(abs(posture), 1e-10))
                 delta += posture * np.clip(scale, 0., 1.)
-            next_q = np.clip(q[indices] + np.clip(delta, -.12, .12), lo, hi)
+            proposed = q[indices] + np.clip(delta, -.12, .12)
+            next_q = np.clip(proposed, lo, hi)
             if np.max(np.abs(next_q - q[indices])) < 1e-7:
                 break
             q[indices] = next_q
-        return IKResult(None, pe, re)
+        limiting = tuple(JOINTS[i] for i, clipped in zip(indices, proposed != next_q) if clipped)
+        return IKResult(None, pe, re, limiting)
 
     def cartesian_path(self, arm, start, target, joints):
-        """Solve bounded Cartesian waypoints before committing any physics tick."""
+        """Return (stop, path or rejection diagnostics) before committing a physics tick."""
         if arm == "right":
             stop, path = self._path(arm, start, target, joints, elbow_out=True)
             # With some palm rotations additional abduction pins wrist yaw
@@ -182,7 +186,7 @@ class RobotKinematics:
         dp, dr = pose_error(start, target)
         pieces = max(1, ceil(np.linalg.norm(dp) / .025), ceil(np.linalg.norm(dr) / .14))
         if pieces > 48:
-            return "IK_UNREACHABLE", ()
+            return "IK_UNREACHABLE", IKDiagnostics("PATH_LENGTH", requested_waypoint_count=pieces)
         q = np.array(joints.position_rad)
         indices = self.arm_indices(arm)
         other = self.palm(SIDES[1 - SIDES.index(arm)], q)[:3, 3]
@@ -194,12 +198,30 @@ class RobotKinematics:
             waypoint[:3, :3] = Rotation.from_rotvec(fraction * dr).as_matrix() @ start[:3, :3]
             x, y, z = waypoint[:3, 3]
             # Conservative base-frame palm envelope and other-palm exclusion.
-            if not (.08 <= x <= .75 and abs(y) <= .65 and .03 <= z <= .80
-                    and np.linalg.norm(waypoint[:3, 3] - other) >= .10):
-                return "WORKSPACE", ()
+            if not (.08 <= x <= .75 and abs(y) <= .65 and .03 <= z <= .80):
+                return "WORKSPACE", IKDiagnostics("PALM_ENVELOPE", failed_waypoint_index=i,
+                                                   requested_waypoint_count=pieces)
+            if not np.linalg.norm(waypoint[:3, 3] - other) >= .10:
+                return "WORKSPACE", IKDiagnostics("OTHER_PALM_CLEARANCE", failed_waypoint_index=i,
+                                                   requested_waypoint_count=pieces)
             solution = self.inverse(arm, waypoint, q, elbow_out=elbow_out)
             if solution.joint_rad is None:
-                return "IK_UNREACHABLE", ()
+                pe, re = solution.position_error_m, solution.rotation_error_rad
+                if not (isfinite(pe) and isfinite(re)):
+                    return "IK_UNREACHABLE", IKDiagnostics("SOLVER_INPUT", failed_waypoint_index=i,
+                                                           requested_waypoint_count=pieces)
+                if solution.limiting_joints:
+                    reason = "JOINT_LIMIT_CONSTRAINED"
+                elif re <= .002:
+                    reason = "POSITION_RESIDUAL"
+                elif pe <= .00025:
+                    reason = "ORIENTATION_RESIDUAL"
+                else:
+                    reason = "POSITION_AND_ORIENTATION_RESIDUAL"
+                return "IK_UNREACHABLE", IKDiagnostics(
+                    reason, failed_waypoint_index=i, requested_waypoint_count=pieces,
+                    solver_position_residual_m=pe, solver_rotation_residual_rad=re,
+                    limiting_joints=solution.limiting_joints)
             q[indices] = solution.joint_rad
             path.append(solution.joint_rad)
         return None, tuple(path)

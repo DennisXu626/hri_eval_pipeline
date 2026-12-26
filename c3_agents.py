@@ -1,7 +1,6 @@
 """Model-facing C3 adapter. Its inputs are atomic calls and hardware-legal results."""
 
 import base64
-from collections import Counter, deque
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -17,9 +16,10 @@ from urllib.request import ProxyHandler, Request, build_opener
 from PIL import Image
 
 from c3_budget import Price
+from c3_client_results import ClientAtomicResult, ClientMotionResult, IKDiagnostics, ToolAllowance, VisionCapture
 from c3_contracts import (AtomicCall, AtomicResult, BaseMotionResult, HandResult, HumanHandResult,
                           MotionResult, ObjectResult, RGBDResult, RobotStateResult, WaitResult, tool_schemas)
-from hardware_contracts import HEIGHT, WIDTH
+from hardware_contracts import HEIGHT, PADS, WIDTH
 from perception_assets import PROMPTS
 
 TASK_INSTRUCTION = ("Pick up the object and hand it safely to the receiving person. Offer the appropriate "
@@ -27,29 +27,54 @@ TASK_INSTRUCTION = ("Pick up the object and hand it safely to the receiving pers
         "person has taken the load, and move your hand clear.")
 CONTROL = ("Use one atomic tool per decision. Positions are metres and rotations use unit "
            "quaternions in w,x,y,z order. In the fork frame +X points along the handle and "
-           "-X points toward the tines. The base is fixed. For a timed dwell, use "
-           "wait_for_contact_or_release with event timeout.")
+           "-X points toward the tines. Read-only calls leave sim_s unchanged. cached_same_tick means "
+           "vision reused the capture and target inference. Only executed moves, hand commands and "
+           "waits advance sim_s (see elapsed_sim_s). prior_tick marks older measurements. "
+           "unchanged_same_tick marks repeated data. An output's observation key points into observations. "
+           "Stereo is left then right. Tactile loads can be self-contact or external. Wait for a new "
+           "event, or use event=timeout to dwell.")
+HARDWARE = (
+    "Fixed G1 base_link has +X forward, +Y left, +Z up. W01 wrist to palm mount is +0.045 m "
+    "along wrist X, +90 degrees about wrist Y. Palm +Z extends toward straight fingers, +X "
+    "toward curls, +Y toward the right thumb or left little finger. Unloaded thumb/index "
+    "pinch midpoint is [0.068,+0.030,0.109] m right and [0.068,-0.030,0.109] m left. Pad-centre "
+    "gaps are 0.124/0.107/0.025 m for open/pregrasp/pinch. Palm and object frames are independent. "
+    "T_base_palm=T_base_object*T_object_palm uses your chosen relative transform. frame=ee "
+    "right-multiplies the current palm pose by the local delta. On planning rejection achieved_pose "
+    "is the current encoder-derived pose. Planning checks x=0.08–0.75, |y|<=0.65, z=0.03–0.80 m "
+    "and at least 0.10 m between palms. Mechanical and tracking stops may follow partial execution. "
+    "Joint arrays list legs (hip pitch/roll/yaw, "
+    "knee, ankle pitch/roll), waist (yaw/roll/pitch), arms (shoulder pitch/roll/yaw, elbow, "
+    "wrist roll/pitch/yaw), hands. Paired groups are left then right. Each hand lists thumb "
+    "CMC_FE/AA, MCP_FE/AA, IP, then index/middle/ring/pinky MCP_FE/AA, PIP, DIP, plus pinky CMC "
+    "before pinky MCP. IK and W01 targets obey joint bounds and W01 coupling. Wrist/palm "
+    "poses are left then right in base_link. A pad row is "
+    "[pad_index,sample_s,Fx,Fy,Fz,Tx,Ty,Tz,saturated] in pad axes. Pads run thumb to pinky, left then right."
+)
 RECOVER = "The previous response did not contain one valid atomic tool call. Return exactly one valid tool call."
 DESCRIPTIONS = (
-    "Capture head stereo and aligned depth when available.",
-    "Request a visual or supported in-hand pose estimate for a registered object. "
+    "Read-only head stereo capture and aligned depth when available.",
+    "Read-only visual or supported in-hand object pose. "
     "Use the exact prompt for the selected asset, including punctuation. "
     + ", ".join(f'{asset} = "{prompt}"' for asset, prompt in PROMPTS.items()),
-    "Request a visual estimate of the receiving hand and its visible landmarks.",
-    "Read robot encoders, palm and wrist poses, and delayed fingertip pad wrenches.",
-    "Move the selected palm to a Cartesian pose in base_link or relative to the palm. "
-    "Use pose_6d=[x,y,z,qw,qx,qy,qz] with a unit quaternion (norm within 0.001 of 1).",
-    "Command a hand preset or 22 W01 joint targets in radians.",
-    "Wait for a delayed fingertip event or the requested simulation duration.",
-    "Request base translation and yaw. The fixed base reports unsupported.",
+    "Read-only visual estimate of the receiving hand and landmarks.",
+    "Read-only robot encoders, palm/wrist poses and delayed pad wrenches.",
+    "Palm target in base_link or palm-relative. Use pose_6d=[x,y,z,qw,qx,qy,qz] with a unit quaternion "
+    "(norm within 0.001 of 1). Execution advances sim_s. Planning rejection uses zero time.",
+    "Hand preset or 22 W01 joint targets in radians. Execution advances sim_s.",
+    "Advance sim_s until a new delayed fingertip event or the requested timeout.",
+    "Unsupported on the fixed base.",
 )
 ORIGIN = "https://api.openai.com"
 ROUTES = {"responses": "/v1/responses", "chat": "/v1/chat/completions", "models": "/v1/models"}
 MAX_REPLY = 1_048_576
 IMAGE_TOKEN_BOUND = 2048
 FRAMING_TOKEN_BOUND = 512
-RESULT_TYPES = dict(zip(tool_schemas(), (RGBDResult, ObjectResult, HumanHandResult, RobotStateResult,
-                                        MotionResult, HandResult, WaitResult, BaseMotionResult), strict=True))
+RESULT_TYPES = dict(zip(tool_schemas(), ((RGBDResult,), (ObjectResult,), (HumanHandResult,), (RobotStateResult,),
+                                        (MotionResult, ClientMotionResult), (HandResult,), (WaitResult,),
+                                        (BaseMotionResult,)), strict=True))
+READ_CHANNELS = {"observe_rgbd": "stereo", "locate_object": "object",
+                 "locate_human_hand": "receiving_hand", "get_robot_state": "robot"}
 
 
 def packed(value):
@@ -91,46 +116,96 @@ def _image_url(canvas):
     return "data:image/png;base64," + base64.b64encode(stream.getvalue()).decode("ascii")
 
 
-def _result(result):
+def _result(result, capture):
     data = result.data
     if type(data) is RGBDResult:
-        data = dict(frame_id=data.frame_id, capture_s=data.capture_s, baseline_m=data.baseline_m,
-                    depth_source=data.depth_source, image="head stereo, left eye then right eye")
+        data = dict(baseline_m=data.baseline_m, depth_source=data.depth_source)
+    elif type(data) is RobotStateResult:
+        # The fixed ordering and base frame are documented once with the controls.
+        joints = data.joints
+        data = dict(joints=dict(position_rad=_plain(joints.position_rad),
+                                velocity_rad_s=_plain(joints.velocity_rad_s), torque_nm=_plain(joints.torque_nm)),
+                    wrist_poses=_plain(data.wrist_poses), palm_poses=_plain(data.palm_poses),
+                    pad_wrenches=[_plain((PADS.index(w.pad), w.timestamp_s, *w.force_n, *w.torque_nm,
+                                          w.saturated)) for w in data.pad_wrenches],
+                    pad_sample_s=data.pad_sample_s, recent_wrench_summary=_plain(data.recent_wrench_summary))
+        for pose in data["wrist_poses"] + data["palm_poses"]:
+            del pose["frame_id"]
     else:
         data = _plain(data)
-    return dict(status=result.status, timestamp_s=result.timestamp_s, elapsed_sim_s=result.elapsed_sim_s,
-                error=_plain(result.error), data=data)
+    view = dict(status=result.status, sim_s=round(result.timestamp_s, 6),
+                elapsed_sim_s=round(result.elapsed_sim_s, 6), data=data)
+    if result.error is not None:
+        view["error"] = _plain(result.error)
+    if capture is not None:
+        view.update(_plain(capture))
+    elif type(result.data) is RGBDResult:
+        view.update(frame_id=result.data.frame_id, capture_s=result.data.capture_s)
+    return view
 
 
 class PublicContext:
     def __init__(self):
         self.image = None
-        self.recent = deque(maxlen=3)
-        self.older = Counter()
+        self.observations = {}
+        self.last_call_id = None
+        self.last_call = None
+        self.last_output = None
+        self.sim_s = 0.
+        self.remaining = None
 
     def record(self, call, result):
-        if type(call) is not AtomicCall or type(result) is not AtomicResult:
+        if type(call) is not AtomicCall or type(result) not in (AtomicResult, ClientAtomicResult):
             raise TypeError("Expected atomic I/O")
         args = call.arguments()
-        if result.data is not None and type(result.data) is not RESULT_TYPES[call.tool]:
+        if result.data is not None and type(result.data) not in RESULT_TYPES[call.tool]:
             raise TypeError("Unexpected atomic result type")
-        data = _result(result)
-        if len(self.recent) == self.recent.maxlen:
-            tool, _, old, _, _ = self.recent[0]
-            self.older[tool, old["status"]] += 1
-        self.recent.append((call.tool, args, data, call.call_id, packed(data)))
-        if type(result.data) is RGBDResult:
+        capture, remaining = None, None
+        if type(result) is ClientAtomicResult:
+            capture, remaining = result.vision_capture, result.remaining
+        if (type(capture) not in (VisionCapture, type(None))
+                or type(remaining) not in (ToolAllowance, type(None))
+                or (type(result.data) is ClientMotionResult
+                    and type(result.data.ik_diagnostics) not in (IKDiagnostics, type(None)))):
+            raise TypeError("Unexpected atomic result metadata")
+        view = _result(result, capture)
+        channel = READ_CHANNELS.get(call.tool, "last_action")
+        prior = self.observations.get(channel)
+        if type(result.data) is RGBDResult and (prior is None or prior["frame_id"] != view["frame_id"]):
             self.image = _stereo(result.data)
+        output = view
+        if result.data is not None or channel == "last_action":
+            if channel == "last_action":
+                view.update(tool=call.tool, arguments=args)
+            output = {key: value for key, value in view.items()
+                      if key not in ("data", "arguments", "frame_id", "capture_s")}
+            output["observation"] = channel
+            if channel != "last_action":
+                del view["elapsed_sim_s"]  # Read-only by contract. Keep elapsed time in the direct reply.
+                if prior is not None and dict(prior, cached_same_tick=False) == dict(view, cached_same_tick=False):
+                    output["unchanged_same_tick"] = True
+            self.observations[channel] = view
+        elif args:
+            output["arguments"] = args
+        self.last_call_id = call.call_id
+        self.last_output = output
+        self.last_call = dict(tool=call.tool, **{key: value for key, value in output.items() if key != "tool"})
+        self.sim_s = view["sim_s"]
+        self.remaining = _plain(remaining)
 
-    def prefix(self, *, recovery=False, native=False):
-        history = [dict(tool=tool, arguments=args, result=dict(status=value["status"],
-                    timestamp_s=value["timestamp_s"], error=value["error"]))
-                   for tool, args, value, _, _ in list(self.recent)[:-1]]
-        summary = dict(older=[[tool, status, count] for (tool, status), count in sorted(self.older.items())],
-                       recent=history)
-        if self.recent and not native:
-            tool, args, result, _, _ = self.recent[-1]
-            summary["latest"] = dict(tool=tool, arguments=args, result=result)
+    def prefix(self, *, recovery=False, native=False, input_tokens_remaining=None):
+        observations = {}
+        for channel, view in self.observations.items():
+            if channel in READ_CHANNELS.values() and view["sim_s"] < self.sim_s:
+                view = dict(view, prior_tick=True)
+            observations[channel] = view
+        summary = dict(sim_s=self.sim_s, observations=observations)
+        if self.remaining is not None or input_tokens_remaining is not None:
+            summary["remaining"] = dict(self.remaining or {})
+            if input_tokens_remaining is not None:
+                summary["remaining"]["episode_input_tokens"] = input_tokens_remaining
+        if self.last_call is not None and not native:
+            summary["last_call"] = self.last_call
         if recovery:
             summary["response_format_reminder"] = RECOVER
         return CONTROL + "\n" + packed(summary)
@@ -165,13 +240,15 @@ class ModelProfile:
             raise ValueError(f"Missing or mismatched pricing for {self.name}")
 
 
-def request_payload(profile, context, *, continuation=None, recovery=False, endpoint=None):
+def request_payload(profile, context, *, continuation=None, recovery=False, endpoint=None,
+                    input_tokens_remaining=None):
     endpoint = endpoint or profile.endpoint
     if endpoint not in ("responses", "chat") or (endpoint == "chat" and profile.reasoning):
         raise ValueError("Unsupported endpoint capability")
-    native = bool(context.recent and continuation and continuation[0] == endpoint
-                  and continuation[1] == context.recent[-1][3])
-    prompt = context.prefix(recovery=recovery, native=native)
+    native = bool(context.last_call_id and continuation and continuation[0] == endpoint
+                  and continuation[1] == context.last_call_id)
+    prompt = context.prefix(recovery=recovery, native=native, input_tokens_remaining=input_tokens_remaining)
+    instructions = TASK_INSTRUCTION + "\n" + HARDWARE
     body = dict(model=profile.name, tools=strict_tools(endpoint), parallel_tool_calls=False,
                 tool_choice="required", store=False, service_tier="default")
     if endpoint == "responses":
@@ -182,18 +259,18 @@ def request_payload(profile, context, *, continuation=None, recovery=False, endp
         if native:
             entries.extend(continuation[2])
             entries.append(dict(type="function_call_output", call_id=continuation[3],
-                                output=context.recent[-1][4]))
-        body.update(instructions=TASK_INSTRUCTION, input=entries, max_output_tokens=profile.max_output)
+                                output=packed(context.last_output)))
+        body.update(instructions=instructions, input=entries, max_output_tokens=profile.max_output)
         if profile.reasoning:
             body.update(reasoning={"effort": profile.reasoning}, include=["reasoning.encrypted_content"])
     else:
         content = [dict(type="text", text=prompt)]
         if context.image:
             content.append(dict(type="image_url", image_url=dict(url=context.image, detail="low")))
-        entries = [dict(role="system", content=TASK_INSTRUCTION), dict(role="user", content=content)]
+        entries = [dict(role="system", content=instructions), dict(role="user", content=content)]
         if native:
             entries.append(dict(role="assistant", tool_calls=continuation[2]))
-            entries.append(dict(role="tool", tool_call_id=continuation[3], content=context.recent[-1][4]))
+            entries.append(dict(role="tool", tool_call_id=continuation[3], content=packed(context.last_output)))
         body.update(messages=entries, max_completion_tokens=profile.max_output)
     return body
 
@@ -418,8 +495,10 @@ class OpenAIC3Agent:
         for attempt in range(1, 4):
             if deadline is not None and now() >= deadline:
                 raise ProviderFailure("deadline")
+            used_inputs = sum(row["inputs"] for row in self.ledger.requests(self.episode).values())
             payload = request_payload(self.profile, self.context, continuation=self.continuation,
-                                      endpoint=self.endpoint, recovery=recovery)
+                                      endpoint=self.endpoint, recovery=recovery,
+                                      input_tokens_remaining=max(0, self.ledger.episode_limits[0] - used_inputs))
             if self.resolved is not None:
                 payload["model"] = self.resolved
             self.profile.verify_price(self.ledger.prices.get(self.profile.name))

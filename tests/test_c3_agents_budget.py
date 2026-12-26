@@ -9,16 +9,19 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 import mujoco as mj
+import numpy as np
 
 from c3_agents import (ModelProfile, MockProviderTransport, OpenAIC3Agent, OpenAITransport,
                        ProviderFailure, PublicContext, input_bound, packed, parse_single, request_payload)
-from c3_audit import inspect_source
+from c3_audit import assert_public_payload, inspect_source
 from c3_budget import BudgetLedger, BudgetStop, HARD_CAP, Price, usd_to_micro
-from c3_contracts import AtomicCall, AtomicResult, tool_schemas
+from c3_contracts import AtomicCall, AtomicResult, HumanHandResult, Pose, tool_schemas
 from c3_evaluate import write_json
 from c3_mujoco import C3MuJoCo
+from c3_robot import IKResult, RobotKinematics, pose_from_matrix
 from c3_runner import _checkpoint, main, model_config, preflight, run_campaign
 from c3_tools import C3Tools, CIMockVision
+from hardware_contracts import HEIGHT, JOINTS, PADS, WIDTH
 from perception_assets import PROMPTS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +31,19 @@ def response(name="gpt-4o", *, tool="get_robot_state", arguments="{}", count=1):
     return dict(model=name, status="completed", usage=dict(input_tokens=100, output_tokens=20),
                 output=[dict(type="function_call", call_id=f"tool_{i}", id=f"fc_{i}",
                              name=tool, arguments=arguments) for i in range(count)])
+
+
+class PublicFixtureVision(CIMockVision):
+    def __init__(self):
+        super().__init__(Pose((.32, -.30, .09), (.5, .5, .5, .5)))
+
+    def hand(self, observation):
+        palm = Pose((.51, -.22, .31), (1., 0., 0., 0.))
+        return HumanHandResult(palm, None, (("index", (.53, -.21, .32)),), .7, .01, "unavailable")
+
+
+def observation_summary(body):
+    return json.loads(body["input"][0]["content"][0]["text"].rsplit("\n", 1)[1])
 
 
 class AgentBudgetTests(unittest.TestCase):
@@ -71,6 +87,202 @@ class AgentBudgetTests(unittest.TestCase):
                          [{k: v for k, v in tool.items() if k != "type"} for tool in bodies[0]["tools"]])
         with self.assertRaises(ValueError):
             ModelProfile("test", "low", "chat")
+
+    def test_alternating_queries_keep_all_public_channels_in_mock_provider_requests(self):
+        look = ("locate_object", dict(asset="fork_v1", prompt="a fork."))
+        hand = ("locate_human_hand", {})
+        state = ("get_robot_state", {})
+        wait = ("wait_for_contact_or_release", dict(arm="right", event="timeout", timeout_s=.04))
+        steps = [look, hand, state, look, state, hand, wait, state, look, hand, state]
+        transport = MockProviderTransport(response(tool=tool, arguments=packed(args)) for tool, args in steps)
+        agent = OpenAIC3Agent(self.models["gpt-4o"], transport, self.ledger(), "continuity")
+        results = []
+        with (C3MuJoCo(render=False) as env, patch.object(env, "_render", True),
+              patch.object(env, "_renderer", object()), patch("c3_mujoco.render_view", return_value=bytes(WIDTH * HEIGHT * 3))):
+            tools = C3Tools(env, PublicFixtureVision())
+            for turn in range(len(steps)):
+                call = agent.decide(turn)
+                result = tools.dispatch(call)
+                results.append(result)
+                agent.record(call, result)
+            self.assertEqual(tools.vision_updates, 2)
+        requests = [body for _, body in transport.requests]
+        for turn, body in enumerate(requests[3:], 3):
+            seen = observation_summary(body)["observations"]
+            self.assertEqual(seen["object"]["data"]["pose"]["quaternion_wxyz"], [.5] * 4)
+            self.assertEqual(seen["receiving_hand"]["data"]["palm"]["position_m"], [.51, -.22, .31])
+            self.assertEqual(seen["receiving_hand"]["data"]["landmarks"], [["index", [.53, -.21, .32]]])
+            for arm, palm in enumerate(seen["robot"]["data"]["palm_poses"]):
+                source = results[2 if turn < 8 else 7].data.palm_poses[arm]
+                self.assertEqual(palm["position_m"], [round(x, 6) for x in source.position_m])
+            assert_public_payload(body)
+
+        at_wait = observation_summary(requests[7])
+        self.assertEqual(at_wait["sim_s"], .04)
+        self.assertEqual(at_wait["observations"]["last_action"]["elapsed_sim_s"], .04)
+        self.assertTrue(at_wait["observations"]["object"]["prior_tick"])
+        self.assertTrue(at_wait["observations"]["receiving_hand"]["prior_tick"])
+        after_robot = observation_summary(requests[8])["observations"]
+        self.assertNotIn("prior_tick", after_robot["robot"])
+        self.assertEqual(after_robot["last_action"], at_wait["observations"]["last_action"])
+        self.assertEqual(len(after_robot["robot"]["data"]["joints"]["torque_nm"]), len(JOINTS))
+        self.assertEqual(after_robot["robot"]["data"]["pad_wrenches"], [
+            [i, round(w.timestamp_s, 6), *map(lambda x: round(x, 6), w.force_n + w.torque_nm), w.saturated]
+            for i, w in enumerate(results[7].data.pad_wrenches)])
+
+        # A failed read without a packet reports the failure and keeps the last measurement.
+        call = AtomicCall("infra", "locate_human_hand", "{}")
+        agent.context.record(call, AtomicResult("infra", "unavailable", .04, 0.))
+        restarted = observation_summary(request_payload(agent.profile, agent.context))
+        self.assertEqual(restarted["last_call"]["status"], "unavailable")
+        self.assertEqual(restarted["observations"]["receiving_hand"]["data"]["age_s"], .01)
+
+    def test_same_tick_cache_and_clock_are_explicit_without_repeating_numeric_payloads(self):
+        ctx = PublicContext()
+        profile = self.models["gpt-4o"]
+        args = dict(asset="fork_v1", prompt="a fork.")
+        calls = [AtomicCall("1", "locate_object", packed(args)), AtomicCall("2", "get_robot_state", "{}"),
+                 AtomicCall("3", "locate_object", packed(args)), AtomicCall("4", "locate_object",
+                                                                           packed(dict(asset="cup_v1", prompt="a cup.")))]
+        with (C3MuJoCo(render=False) as env, patch.object(env, "_render", True),
+              patch.object(env, "_renderer", object()), patch("c3_mujoco.render_view", return_value=bytes(WIDTH * HEIGHT * 3))):
+            tools = C3Tools(env, PublicFixtureVision())
+            for call in calls[:3]:
+                result = tools.dispatch(call)
+                ctx.record(call, result)
+                self.assertEqual((result.timestamp_s, result.elapsed_sim_s), (0., 0.))
+                if call.tool == "locate_object":
+                    self.assertEqual(result.vision_capture.cached_same_tick, call.call_id == "3")
+                    self.assertEqual(result.vision_capture.frame_id, "stereo-0")
+            first = request_payload(profile, ctx)
+            snapshot = observation_summary(first)
+            self.assertEqual(snapshot["sim_s"], 0.)
+            self.assertEqual(snapshot["last_call"]["elapsed_sim_s"], 0.)
+            self.assertTrue(snapshot["last_call"]["unchanged_same_tick"])
+            self.assertTrue(snapshot["observations"]["object"]["cached_same_tick"])
+            self.assertEqual(snapshot["remaining"], dict(tool_calls=29, vision_updates=11, sim_s=44.))
+            self.assertEqual(packed(snapshot).count('"quaternion_wxyz":[0.5,0.5,0.5,0.5]'), 1)
+            self.assertEqual(packed(snapshot).count('"position_rad"'), 1)
+            self.assertNotIn('"capabilities"', packed(snapshot))
+            self.assertNotIn('"names"', packed(snapshot))
+            self.assertLess(input_bound(first, None), self.budget["decision_input_tokens"])
+            cup = tools.dispatch(calls[3])
+            self.assertFalse(cup.vision_capture.cached_same_tick)
+            self.assertEqual(cup.vision_capture.frame_id, result.vision_capture.frame_id)
+            self.assertEqual(tools.vision_updates, 2)
+            self.assertEqual(env.ticks, 0)
+
+    def test_planning_rejection_returns_robot_only_ik_diagnostics(self):
+        targets = (([3, 0, 0, 1, 0, 0, 0], "REQUEST_RANGE", "WORKSPACE"),
+                   ([1.49, 0, 0, 1, 0, 0, 0], "PATH_LENGTH", "IK_UNREACHABLE"),
+                   ([0, 0, 0, 0, 1, 0, 0], "POSITION_RESIDUAL", "IK_UNREACHABLE"))
+        with C3MuJoCo(render=False) as env:
+            for _ in range(2):
+                env.wait_tick()
+            tools = C3Tools(env, CIMockVision())
+            position = env.joints().position_rad
+            for index, (target, reason, error) in enumerate(targets):
+                with self.subTest(reason=reason):
+                    call = AtomicCall(str(index), "move_ee",
+                                      packed(dict(arm="right", frame="ee", pose_6d=target)))
+                    result = tools.dispatch(call)
+                    self.assertEqual((result.status, result.error.code, result.elapsed_sim_s), ("rejected", error, 0.))
+                    self.assertEqual(result.data.achieved_pose, pose_from_matrix(env.kinematics.palm("right", position)))
+                    diagnostic = result.data.ik_diagnostics
+                    self.assertFalse(diagnostic.executed)
+                    self.assertEqual(diagnostic.reason_code, reason)
+                    if reason == "PATH_LENGTH":
+                        self.assertEqual(diagnostic.requested_waypoint_count, 60)
+                    if reason == "POSITION_RESIDUAL":
+                        self.assertLessEqual(1, diagnostic.failed_waypoint_index)
+                        self.assertLessEqual(diagnostic.failed_waypoint_index, diagnostic.requested_waypoint_count)
+                        self.assertGreater(diagnostic.solver_position_residual_m, .00025)
+                        self.assertLessEqual(diagnostic.solver_rotation_residual_rad, .002)
+                    ctx = PublicContext()
+                    ctx.record(call, result)
+                    payload = request_payload(self.models["gpt-4o"], ctx)
+                    assert_public_payload(payload)
+                    view = observation_summary(payload)["observations"]["last_action"]["data"]
+                    self.assertEqual(set(view["ik_diagnostics"]), {
+                        "reason_code", "executed", "failed_waypoint_index", "requested_waypoint_count",
+                        "solver_position_residual_m", "solver_rotation_residual_rad", "limiting_joints"})
+                    self.assertEqual(set(view["achieved_pose"]), {"frame_id", "position_m", "quaternion_wxyz"})
+            limited = IKResult(None, .001, .014, ("right_wrist_roll_joint",))
+            with patch.object(RobotKinematics, "inverse", return_value=limited):
+                result = tools.dispatch(call)
+            diagnostic = result.data.ik_diagnostics
+            self.assertEqual(diagnostic.reason_code, "JOINT_LIMIT_CONSTRAINED")
+            self.assertEqual(diagnostic.limiting_joints, limited.limiting_joints)
+            self.assertEqual(diagnostic.solver_rotation_residual_rad, .014)
+            self.assertEqual(env.joints().position_rad, position)
+            self.assertEqual(env.ticks, 2)
+
+    def test_shared_hardware_text_matches_no_load_w01_calibration(self):
+        profiles = self.models
+        self.assertEqual(set(profiles), {"gpt-4o", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"})
+        bodies = [request_payload(profile, PublicContext()) for profile in profiles.values()]
+        for key in ("instructions", "tools", "input"):
+            self.assertEqual(len({packed(body[key]).encode("ascii") for body in bodies}), 1)
+        doc = bodies[0]["instructions"]
+        self.assertIn("T_base_object*T_object_palm", doc)
+        self.assertIn("[0.068,+0.030,0.109]", doc)
+        self.assertIn("[0.068,-0.030,0.109]", doc)
+        with C3MuJoCo(render=False) as env:
+            for side, sign in (("left", -1), ("right", 1)):
+                q = np.array(env.joints().position_rad)
+                hand = env._hand[side]
+                indices = [JOINTS.index(name) for name in hand.names]
+                for preset, gap in (("open", .124), ("pregrasp", .107), ("pinch", .025)):
+                    q[indices] = hand.preset(preset)
+                    from_base = np.linalg.inv(env.kinematics.palm(side, q))
+                    a, b = [(from_base @ env.kinematics._frame(name, q))[:3, 3]
+                            for name in PADS if name in (f"{side}_thumb_elastomer", f"{side}_index_elastomer")]
+                    self.assertAlmostEqual(np.linalg.norm(a - b), gap, delta=.001)
+                    if preset == "pinch":
+                        np.testing.assert_allclose((a + b) / 2, (.068, sign * .030, .109), atol=.001)
+
+    def test_32_turn_replay_fits_frozen_reservations_with_mocked_usage(self):
+        look = ("locate_object", dict(asset="fork_v1", prompt="a fork."))
+        hand = ("locate_human_hand", {})
+        state = ("get_robot_state", {})
+        wait = ("wait_for_contact_or_release", dict(arm="right", event="timeout", timeout_s=.04))
+        reject = ("move_ee", dict(arm="right", frame="ee", pose_6d=[1.49, 0, 0, 1, 0, 0, 0]))
+        steps = ([("observe_rgbd", {}), look, hand, state, wait, state, look, reject]
+                 + [look, hand, state, wait, state, look] * 4)
+        with (C3MuJoCo(render=False) as env, patch.object(env, "_render", True),
+              patch.object(env, "_renderer", object()), patch("c3_mujoco.render_view", return_value=bytes(WIDTH * HEIGHT * 3))):
+            tools = C3Tools(env, PublicFixtureVision())
+            results = [tools.dispatch(AtomicCall(str(i + 1), tool, packed(args)))
+                       for i, (tool, args) in enumerate(steps)]
+        self.assertEqual(tools.calls, 32)
+        self.assertEqual(tools.vision_updates, 6)
+        for name, profile in self.models.items():
+            with self.subTest(model=name):
+                ledger = BudgetLedger(self.root / f"{name}.jsonl", run_id="32-turn", prices=self.prices,
+                                      episode_inputs=self.budget["episode_input_tokens"],
+                                      episode_outputs=self.budget["episode_output_tokens"],
+                                      decision_inputs=self.budget["decision_input_tokens"],
+                                      decision_outputs=self.budget["decision_output_tokens"])
+                replies = []
+                for tool, args in steps:
+                    reply = response(name, tool=tool, arguments=packed(args))
+                    # A replay of the ledger's reservation rules under fixed mocked usage.
+                    reply["usage"] = dict(input_tokens=1650, output_tokens=100)
+                    if profile.reasoning:
+                        reply["output"].insert(0, dict(type="reasoning", id="rs_replay", encrypted_content="A" * 512))
+                    replies.append(reply)
+                wire = MockProviderTransport(replies)
+                agent = OpenAIC3Agent(profile, wire, ledger, "replay")
+                for turn, result in enumerate(results):
+                    call = agent.decide(turn)
+                    agent.record(call, result)
+                self.assertEqual(ledger.totals()["submissions"], 32)
+                self.assertEqual(ledger.totals()["overruns"], 0)
+                self.assertEqual(len(wire.requests), 32)
+                last = wire.requests[-1][1]
+                self.assertEqual(observation_summary(last)["remaining"]["episode_input_tokens"], 12_850)
+                self.assertLessEqual(input_bound(last, agent.context.image), 12_850)
+                assert_public_payload(last)
 
     def test_native_single_tool_and_followup(self):
         for count in (0, 2):

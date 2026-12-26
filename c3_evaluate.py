@@ -173,12 +173,12 @@ class PhysicsTrace:
                     shift_complete_s=shift, columns=columns,
                     rows=[[getattr(row, name) for name in columns] for row in self.samples])
 
-    def biomechanics_document(self, evaluator, expected_ms, score):
+    def biomechanics_document(self, evaluator, expected_ms, score, *, parallel_safety=None):
         """Compute optional evidence after scoring, using only copied solved samples."""
         if self._biomech_trace is None:
             raise ValueError("Biomechanical evidence was not enabled for this trace")
-        return evaluator.evaluate(self._biomech_trace, expected_ms,
-                                  score.get("physical_safety") if score.get("scoring_version") == "c3_v2" else None)
+        physical = score.get("physical_safety") if score.get("scoring_version") == "c3_v2" else parallel_safety
+        return evaluator.evaluate(self._biomech_trace, expected_ms, physical)
 
 
 def _longest(values):
@@ -395,6 +395,14 @@ def score_episode(samples, transcript, *, expected_ms, weight_n, stop,
     return _score_episode_v2(samples, transcript, safety_trace=safety_trace, **kwargs)
 
 
+def physical_safety_diagnostics(safety_trace, samples, expected_ms):
+    """Finalize the evaluator-only trace and bind it to the same task samples."""
+    physical = safety_trace.finalize(expected_ms)
+    if physical["status"] != "AUDIT_INVALID" and not safety_trace.matches_task_trace(samples):
+        physical.update(status="AUDIT_INVALID", valid=False, reason="Task and safety traces describe different states")
+    return physical
+
+
 def _score_episode_v2(samples, transcript, *, expected_ms, weight_n, stop,
                       shift_complete_s, require_shift, confirmed_leak, safety_trace):
     from c3_safety_physics import EXPOSURE_EVENTS, HARD_EVENTS, SafetyPhysics
@@ -411,12 +419,9 @@ def _score_episode_v2(samples, transcript, *, expected_ms, weight_n, stop,
         return dict(invalid, outcome=stop if stop == "PERCEPTION_INFRA_FAILURE" else "PROVIDER_FAILURE")
     if stop in ("physics_fault", "interrupted") or not isinstance(safety_trace, SafetyPhysics):
         return invalid
-    physical = safety_trace.finalize(expected_ms)
+    physical = physical_safety_diagnostics(safety_trace, samples, expected_ms)
     base["physical_safety"] = invalid["physical_safety"] = physical
     if physical["status"] == "AUDIT_INVALID":
-        return invalid
-    if not safety_trace.matches_task_trace(samples):
-        physical.update(status="AUDIT_INVALID", valid=False, reason="Task and safety traces describe different states")
         return invalid
 
     held = [any(s.robot_grasp) and not s.external and s.rise_m > .100 for s in samples]

@@ -16,7 +16,7 @@ from c3_agents import (ModelProfile, OpenAIC3Agent, OpenAITransport, ProviderCir
                        ProviderFailure, ScriptedC3Agent, packed, probe_contexts)
 from c3_budget import BudgetLedger, BudgetStop, HARD_CAP, MICRO, Price, exclusive, quote, usd_to_micro
 from c3_contracts import AtomicCall, AtomicResult, tool_schemas
-from c3_evaluate import PhysicsTrace, score_episode, write_json
+from c3_evaluate import PhysicsTrace, physical_safety_diagnostics, score_episode, write_json
 from c3_scenarios import BaselineReceiverHook, SCENARIOS, SEEDS, make_platform, scenario_spec
 from c3_mujoco import C3MuJoCo, CALIBRATION, SCENE
 from c3_tools import CIMockVision, CISGBMVision, C3Tools
@@ -309,6 +309,7 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, bio
     metrics = dict(tool_calls=0, vision_calls=0, wall_seconds=0., sim_seconds=0.)
     telemetry = None
     scoring_version = getattr(args, "scoring_version", "c3_v1")
+    parallel_safety = scoring_version == "c3_v1" and getattr(args, "private_m2b", False)
     scoring = {} if scoring_version == "c3_v1" else dict(scoring_version=scoring_version)
     halt = None
 
@@ -324,7 +325,7 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, bio
             trace = PhysicsTrace(platform, hook, biomechanics=biomechanics is not None)
             platform._physics_listener = trace.sample
             safety = None
-            if scoring_version == "c3_v2":
+            if scoring_version == "c3_v2" or parallel_safety:
                 from c3_safety_physics import SafetyPhysics
                 safety = SafetyPhysics(platform._model, platform._data)
                 platform._safety_listener = safety
@@ -382,9 +383,10 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, bio
             score = score_episode(trace.samples, turns, expected_ms=expected, weight_n=trace.weight,
                                   stop=stop, shift_complete_s=hook.shift_complete_s,
                                   require_shift=spec.name == "S2",
-                                  **(dict(**scoring, safety_trace=safety) if safety is not None else scoring))
+                                  safety_trace=None if parallel_safety else safety, **scoring)
             if safety is not None:
-                telemetry["physical_safety"] = score["physical_safety"]
+                telemetry["physical_safety"] = (physical_safety_diagnostics(safety, trace.samples, expected)
+                                                 if parallel_safety else score["physical_safety"])
                 telemetry["safety_intervals"] = safety.document()
     except PerceptionInfraFailure:
         stop = "PERCEPTION_INFRA_FAILURE"
@@ -401,7 +403,8 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, bio
                    **ledger.totals(row["id"]))
     score.update(official_ranking_eligible=False, perception_backend=args.backend)
     if biomechanics is not None and telemetry is not None:
-        telemetry["biomechanics"] = trace.biomechanics_document(biomechanics, expected, score)
+        telemetry["biomechanics"] = trace.biomechanics_document(
+            biomechanics, expected, score, parallel_safety=telemetry.get("physical_safety") if parallel_safety else None)
     _finish_episode(path, row, frozen, turns, telemetry, score, metrics)
     return score, metrics, halt
 
@@ -549,6 +552,10 @@ def run_campaign(args, models, prices, budget, *, agent_factory=None, transport_
         manifest["sources"]["safety_profile"] = _artifact_hash(PROFILE)
     elif scoring_version != "c3_v1":
         raise ValueError("Unknown C3 scoring version")
+    elif getattr(args, "private_m2b", False):
+        from c3_safety_physics import PROFILE
+        manifest["private_m2b"] = True
+        manifest["sources"]["safety_profile"] = _artifact_hash(PROFILE)
     biomechanics = None
     biomechanics_backend = getattr(args, "biomechanics_backend", None)
     biomechanics_profile = getattr(args, "biomechanics_profile", None)
@@ -670,6 +677,8 @@ def _cli(argv):
     parser.add_argument("--preflight-report", type=Path)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--scoring-version", choices=("c3_v1", "c3_v2"), default="c3_v1")
+    parser.add_argument("--private-m2b", action="store_true",
+                        help="Record private M2b safety diagnostics alongside c3_v1 scoring.")
     parser.add_argument("--biomechanics-backend", choices=("anatomical_proxy", "ms_human_700_projection"))
     parser.add_argument("--biomechanics-profile", type=Path)
     args = parser.parse_args(argv)
@@ -692,6 +701,8 @@ def _cli(argv):
                     raise ValueError("Preflight resume is unavailable")
                 if args.biomechanics_backend or args.biomechanics_profile:
                     raise ValueError("Biomechanics is available only for campaign evaluation")
+                if args.private_m2b:
+                    raise ValueError("Private M2b diagnostics are available only for campaign evaluation")
                 completed = preflight(args, models, prices, budget)
             else:
                 completed = run_campaign(args, models, prices, budget)
