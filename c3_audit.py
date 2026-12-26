@@ -43,6 +43,26 @@ PUBLIC = {"c3_contracts", "c3_tools", "c3_tracking", "c3_vision_client", "c3_vis
 SAFETY_PRIVATE = {"c3_safety_physics", "SafetyPhysics", "_safety_listener", "safety_trace",
                   "physical_safety", "safety_intervals", "geometry_sha256", "shield_geom_ids", "first_unresolved"}
 SAFETY_IMPORTERS = {"c3_evaluate", "c3_runner", "c3_audit"}
+BIOMECH_FIELDS = set("""biomechanics biomechanics_backend biomechanics_profile biomech_trace
+requested_backend source_hz ik_hz
+external_joint_moment_proxy_nm joint_limit_utilization max_joint_limit_utilization
+joint_position_rad joint_velocity_rad_s joint_acceleration_rad_s2 inferred_muscle_activation
+inferred_tendon_tension_n independent_coordinates required_independent_joint_torque_nm
+external_independent_joint_torque_nm muscle_tendon_excursion_m dynamics_residual_norm_nm
+quality_gates_pass regularization_sensitivity smoothing_contact_windows physical_contact_evidence
+contact_onset_ms resultant_impulse_ns scalar_contact_impulse_ns peak_contact_force_n
+maximum_contact_penetration_m asset_manifest_sha256 anatomical_proxy ms_human_700_projection
+retargeting_residual wrist_p95_m fingertip_p95_m wrist_orientation_p95_deg contact_point_p95_m
+normalized_dynamics_rms equalities joint_limit_violations dynamics_normalized_rms
+raw_wrist_p95_m raw_fingertip_p95_m force_resultant_relative_error_max wrench_moment_relative_error_max
+force_absolute_error_max_n moment_absolute_error_max_nm worst_window_dynamics_normalized_rms
+muscles accepted_frames candidate_frames solver_failed_frames solver_failure_rate unmapped_contact_frames
+maximum_activation_spread_by_muscle candidate_frame wrist_error_m max_fingertip_error_m
+wrist_orientation_error_deg equality_error_rad full_rate_solver_failures wrist_disagreement_p95_m
+fingertip_disagreement_p95_m orientation_disagreement_p95_deg independent_coordinate_disagreement_rad
+unmapped_contact_frames_full_and_coarse contact_onset_delta_ms contact_impulse_delta_ns""".split())
+BIOMECH_JSON_KEY = re.compile(r'"(' + "|".join(sorted(BIOMECH_FIELDS)) + r')"\s*:')
+BIOMECH_IMPORTERS = {"c3_evaluate", "c3_runner", "c3_audit"}
 IMPORTS = PUBLIC | set("""ast base64 collections dataclasses functools hashlib http.client http.server io json
 math numpy pathlib PIL re secrets time typing types argparse scipy.spatial.transform hardware_contracts
 perception perception_assets""".split())
@@ -79,6 +99,8 @@ def inspect_source(name, text):
                 check(not set(module.split(".")) & LEGACY and (not public or module in allowed))
                 if module == "c3_safety_physics":
                     check(name in SAFETY_IMPORTERS)
+                if module.split(".")[0] == "c3_biomech":
+                    check(name in BIOMECH_IMPORTERS)
                 if public and module == "hri_benchmark.hand_control":
                     check(all(a.name in {"ROOT", "SUFFIXES", "W01Controller"} for a in node.names))
                 if public and module == "mujoco_sensors":
@@ -99,6 +121,7 @@ def inspect_source(name, text):
             check(not set(value.split(".")) & LEGACY)
             if public:
                 check(value not in SAFETY_PRIVATE)
+                check(value not in BIOMECH_FIELDS and "biomech" not in value.lower())
                 if value == "contact" and isinstance(node, ast.Constant) and name in ("c3_contracts", "c3_tools"):
                     continue  # The public delayed-pad event enum.
                 check(value not in {"__import__", "import_module", "eval", "exec", "globals", "getattr", "*"})
@@ -113,10 +136,30 @@ def inspect_source(name, text):
 def static_checks(root=ROOT):
     files = {f.stem: f for f in root.glob("c3_*.py")}
     require(set(files) == PUBLIC | {"c3_mujoco", "c3_receiver", "c3_runner", "c3_audit",
-                                   "c3_scenarios", "c3_evaluate", "c3_safety_physics"}, "Unreviewed module graph")
+                                   "c3_scenarios", "c3_evaluate", "c3_safety_physics", "c3_biomech"},
+            "Unreviewed module graph")
     for name, path in files.items():
         inspect_source(name, path.read_text(encoding="utf8"))
     return sorted(files)
+
+
+def assert_no_biomechanics(payload):
+    """Fail on private field names even if a serialized value is innocuous."""
+    if isinstance(payload, dict):
+        require(not BIOMECH_FIELDS.intersection(payload), "Biomechanical field reached public payload")
+        for value in payload.values():
+            assert_no_biomechanics(value)
+    elif isinstance(payload, (list, tuple)):
+        for value in payload:
+            assert_no_biomechanics(value)
+    elif isinstance(payload, str):
+        require(not BIOMECH_JSON_KEY.search(payload), "Biomechanical field reached public payload")
+        if payload.lstrip().startswith(("{", "[")):
+            try:
+                decoded = json.loads(payload)
+            except json.JSONDecodeError:
+                return  # Public text can start with a brace without being JSON.
+            assert_no_biomechanics(decoded)
 
 
 def behavioral_checks():
@@ -138,7 +181,9 @@ def behavioral_checks():
                 require(all(t["status"] in ("ok", "not_found") for t in transcript), "Audit tool failure")
                 rpc = public_packet(replace(obs, task_id=str(env.seed), instruction=env.metadata["scenario"]),
                                     next(iter(PROMPTS)), "0"*32, "1"*32)
-                result = encode([obs.to_public_dict(), transcript]) + frame(rpc)
+                public_rows = [obs.to_public_dict(), transcript]
+                assert_no_biomechanics([public_rows, rpc])
+                result = encode(public_rows) + frame(rpc)
                 require(canary.encode() not in result, "Private canary reached boundary")
                 return result
 
@@ -221,7 +266,8 @@ def verify_archive(archive=ARCHIVE, logs=LOGS):
 def source_digest():
     files = [*ROOT.glob("c3*.py"), *ROOT.glob("ops/c3/*.*"), ROOT / "profiles_c3.toml",
              ROOT / "mujoco_sensors.py", ROOT / "ops/c2/verify_remote_env.py",
-             ROOT / "profiles_safety_v2.toml",
+             ROOT / "profiles_safety_v2.toml", ROOT / "profiles_biomech.toml",
+             ROOT / "assets_manifests/ms_human_700.lock.json",
              *(ROOT / f for f in ("c2_worker.py", "hardware_contracts.py", "perception.py", "perception_assets.py"))]
     controller = Path(getsourcefile(C3HandController.update))
     # Bind the active reference inputs using names independent of installation paths.

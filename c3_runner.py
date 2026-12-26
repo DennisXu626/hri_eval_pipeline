@@ -300,7 +300,7 @@ def _finish_episode(path, row, frozen, turns, telemetry, score, metrics):
     _checkpoint(path, row, frozen, state="completed", turns=turns, metrics=metrics, artifacts=artifacts)
 
 
-def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger):
+def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, biomechanics=None):
     spec = scenario_spec(row["spec"]["name"], row["spec"]["seed"])
     turns, previous = [], None
     start = monotonic()
@@ -321,7 +321,7 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger):
             vision.reset()
         with make_platform(spec) as platform:
             hook = BaselineReceiverHook(platform, spec)
-            trace = PhysicsTrace(platform, hook)
+            trace = PhysicsTrace(platform, hook, biomechanics=biomechanics is not None)
             platform._physics_listener = trace.sample
             safety = None
             if scoring_version == "c3_v2":
@@ -400,6 +400,8 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger):
     metrics.update(wall_seconds=round(monotonic()-start, 3), stop=stop,
                    **ledger.totals(row["id"]))
     score.update(official_ranking_eligible=False, perception_backend=args.backend)
+    if biomechanics is not None and telemetry is not None:
+        telemetry["biomechanics"] = trace.biomechanics_document(biomechanics, expected, score)
     _finish_episode(path, row, frozen, turns, telemetry, score, metrics)
     return score, metrics, halt
 
@@ -507,6 +509,8 @@ def _summary(output, manifest, results, totals, halt):
              "Independent anti-leak attestation pending. Official ranking eligibility false.", "",
              "| Model | Scenario | Done / planned | Valid | Mean / 100 | Strict | Safety stops | Unsafe | Tools | Vision | USD | Wall seconds |",
              "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    if "biomechanics" in manifest:
+        lines[3:3] = [f"Private biomechanics selection `{manifest['biomechanics']['backend']}`."]
     for row in rows:
         lines.append("| {model} | {scenario} | {completed} / {planned} | {valid} | {mean_score} | "
                      "{strict_success} | {safety_stops} | {count} | {tool_calls} | {vision_calls} | "
@@ -545,6 +549,16 @@ def run_campaign(args, models, prices, budget, *, agent_factory=None, transport_
         manifest["sources"]["safety_profile"] = _artifact_hash(PROFILE)
     elif scoring_version != "c3_v1":
         raise ValueError("Unknown C3 scoring version")
+    biomechanics = None
+    biomechanics_backend = getattr(args, "biomechanics_backend", None)
+    biomechanics_profile = getattr(args, "biomechanics_profile", None)
+    if biomechanics_backend is not None:
+        from c3_biomech import Biomechanics
+        profile = {} if biomechanics_profile is None else {"profile": biomechanics_profile}
+        biomechanics = Biomechanics(biomechanics_backend, **profile)
+        manifest["biomechanics"] = biomechanics.binding
+    elif biomechanics_profile is not None:
+        raise ValueError("A biomechanics profile requires an explicit biomechanics backend")
     manifest = json.loads(packed(manifest))
     frozen = _digest(manifest)
     manifest_file = output / "run_manifest.json"
@@ -561,7 +575,8 @@ def run_campaign(args, models, prices, budget, *, agent_factory=None, transport_
         write_json(manifest_file, dict(manifest, frozen_spec_sha256=frozen))
     if args.mode == "eval":
         available = shutil.disk_usage(output).free
-        if available < len(matrix)*MAX_TELEMETRY_BYTES + 256*1024**2:
+        episode_bytes = MAX_TELEMETRY_BYTES + (128 * 1024**2 if biomechanics is not None else 0)
+        if available < len(matrix)*episode_bytes + 256*1024**2:
             raise ValueError("Insufficient disk space for bounded evaluation output")
     ledger = _new_ledger(output, frozen, prices, campaign_cap if paid else 0, budget, resume=args.resume)
     episodes = output / "episodes"
@@ -618,7 +633,10 @@ def run_campaign(args, models, prices, budget, *, agent_factory=None, transport_
                                   resolved=compatible["resolved"])
         else:
             agent = ScriptedC3Agent()
-        score, metrics, halt = _run_campaign_episode(episode, row, frozen, args, agent, vision, ledger)
+        # Preserve the legacy episode call when biomechanics is disabled.
+        episode_kwargs = {} if biomechanics is None else {"biomechanics": biomechanics}
+        score, metrics, halt = _run_campaign_episode(episode, row, frozen, args, agent, vision, ledger,
+                                                     **episode_kwargs)
         results.append(dict(episode_id=row["id"], model=name, scenario=row["spec"]["name"],
                             score=score, metrics=metrics))
         _summary(output, manifest, results, ledger.totals(), halt)
@@ -652,6 +670,8 @@ def _cli(argv):
     parser.add_argument("--preflight-report", type=Path)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--scoring-version", choices=("c3_v1", "c3_v2"), default="c3_v1")
+    parser.add_argument("--biomechanics-backend", choices=("anatomical_proxy", "ms_human_700_projection"))
+    parser.add_argument("--biomechanics-profile", type=Path)
     args = parser.parse_args(argv)
     try:
         args.max_micro = usd_to_micro(args.max_usd)
@@ -670,6 +690,8 @@ def _cli(argv):
             if args.mode == "preflight":
                 if args.resume:
                     raise ValueError("Preflight resume is unavailable")
+                if args.biomechanics_backend or args.biomechanics_profile:
+                    raise ValueError("Biomechanics is available only for campaign evaluation")
                 completed = preflight(args, models, prices, budget)
             else:
                 completed = run_campaign(args, models, prices, budget)

@@ -53,7 +53,7 @@ def solve_identity(data):
 
 
 class PhysicsTrace:
-    def __init__(self, platform, actor_hook=None):
+    def __init__(self, platform, actor_hook=None, *, biomechanics=False):
         m, d = platform._model, platform._data
         self.platform, self.actor_hook = platform, actor_hook
         self.fork = m.body("fork").id
@@ -76,6 +76,10 @@ class PhysicsTrace:
         self.hand_indices = [platform._hand[side].qa for side in SIDES]
         self.closure = self._closure(d)
         self.opening_targets = [False, False]
+        self._biomech_trace = None
+        if biomechanics:
+            from c3_biomech import BiomechTrace
+            self._biomech_trace = BiomechTrace(platform)
 
     def _closure(self, data):
         return [float(np.linalg.norm(data.qpos[qa]-opening))
@@ -157,6 +161,8 @@ class PhysicsTrace:
                      float(np.linalg.norm(qvel[3:])), tuple(map(float, origin)),
                      tuple(tuple(map(float, d.xpos[i])) for i in self.palms), opening, solve_identity(d))
         self.samples.append(row)
+        if self._biomech_trace is not None:
+            self._biomech_trace.sample(m, d, row.ms)
         if self.actor_hook:
             self.actor_hook.after_sample(row, d)
 
@@ -166,6 +172,13 @@ class PhysicsTrace:
         return dict(sample_period_s=SAMPLE_S, expected_ms=expected_ms, weight_n=self.weight,
                     shift_complete_s=shift, columns=columns,
                     rows=[[getattr(row, name) for name in columns] for row in self.samples])
+
+    def biomechanics_document(self, evaluator, expected_ms, score):
+        """Compute optional evidence after scoring, using only copied solved samples."""
+        if self._biomech_trace is None:
+            raise ValueError("Biomechanical evidence was not enabled for this trace")
+        return evaluator.evaluate(self._biomech_trace, expected_ms,
+                                  score.get("physical_safety") if score.get("scoring_version") == "c3_v2" else None)
 
 
 def _longest(values):

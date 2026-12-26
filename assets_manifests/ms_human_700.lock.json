@@ -1,0 +1,46 @@
+{
+  "repository": "LNSGroup/MS-Human-700",
+  "commit": "2d686957aefd5739cf4d2859a6acfd94c8f84400",
+  "entrypoint": "MS-Human-700-Manipulation.xml",
+  "license": "Apache-2.0",
+  "git_blobs": {
+    "Body_Manipulation/Body_Arm_Hand_r.xml": "148b96a3072d7d9a24ed7726ef40a88e2a86a03e",
+    "Equality/Equality_Upperbody_r.xml": "9795d12459cc8dfc468b0b483c2c897b3d1bcb66",
+    "MS-Human-700-Manipulation.xml": "d8adaeb39cea4617622356e39535070e85ff8691",
+    "Muscle/Muscle_Arm_Hand_r.xml": "ac9a6042f05607240358f2bcebbbbea0093f03d2"
+  },
+  "manifest_sha256": "8a95861f75f84f0f7a0bb97536359c040126fab516cccc435fd0b3520a4f8500",
+  "muscles": 81,
+  "python": "3.13",
+  "mujoco": "3.17.0",
+  "compiled_counts": {
+    "derived": {
+      "muscles": 81,
+      "na": 81,
+      "nbody": 127,
+      "ncam": 0,
+      "neq": 14,
+      "njnt": 42,
+      "nq": 42,
+      "nsite": 2960,
+      "ntendon": 740,
+      "nu": 81,
+      "nv": 42,
+      "nwrap": 2928
+    },
+    "upstream": {
+      "muscles": 81,
+      "na": 81,
+      "nbody": 130,
+      "ncam": 1,
+      "neq": 14,
+      "njnt": 48,
+      "nq": 48,
+      "nsite": 2964,
+      "ntendon": 740,
+      "nu": 81,
+      "nv": 48,
+      "nwrap": 2928
+    }
+  }
+}

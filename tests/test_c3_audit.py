@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from c3_audit import (ARCHIVE, attest, behavioral_checks, evidence, inspect_source,
+from c3_audit import (ARCHIVE, assert_no_biomechanics, attest, behavioral_checks, evidence, inspect_source,
                       source_digest, static_checks, verify_archive, verify_attestation)
 from c3_mujoco import C3MuJoCo
 from c3_robot import ROOT as REFERENCE_ROOT, C3HandController
@@ -137,6 +137,50 @@ class AuditTests(unittest.TestCase):
                 with self.subTest(module=module, fragment=fragment), self.assertRaises(ValueError):
                     inspect_source(module, fragment)
         inspect_source("c3_evaluate", "from c3_safety_physics import SafetyPhysics")
+
+    def test_biomechanics_is_private_in_module_graph_and_nested_payloads(self):
+        self.assertIn("c3_biomech", static_checks())
+        for module in ("c3_agents", "c3_robot", "c3_tools", "c3_vision_client", "c3_operator"):
+            for fragment in ("from c3_biomech import BiomechTrace",
+                             "value = env._biomech_trace",
+                             "return_value = dict(inferred_tendon_tension_n=None)"):
+                with self.subTest(module=module, fragment=fragment), self.assertRaises(ValueError):
+                    inspect_source(module, fragment)
+        inspect_source("c3_evaluate", "from c3_biomech import BiomechTrace")
+        for item in ({"arm": {"joint_limit_utilization": None}},
+                     {"text": '\u007b"inferred_muscle_activation": null\u007d'},
+                     {"human": [{"biomechanics": {}}]}):
+            with self.subTest(item=item), self.assertRaisesRegex(ValueError, "Biomechanical field"):
+                assert_no_biomechanics(item)
+
+    def test_private_projection_fields_are_rejected_individually_on_all_routes(self):
+        # Enumerate the projection schema independently of the audit registry.
+        fields = (
+            "requested_backend", "source_hz", "ik_hz", "inferred_muscle_activation",
+            "muscles", "accepted_frames", "candidate_frames", "solver_failed_frames",
+            "solver_failure_rate", "unmapped_contact_frames", "raw_wrist_p95_m",
+            "raw_fingertip_p95_m", "force_resultant_relative_error_max",
+            "wrench_moment_relative_error_max", "force_absolute_error_max_n",
+            "moment_absolute_error_max_nm", "worst_window_dynamics_normalized_rms",
+            "maximum_activation_spread_by_muscle", "candidate_frame", "wrist_error_m",
+            "max_fingertip_error_m", "wrist_orientation_error_deg", "equality_error_rad",
+            "full_rate_solver_failures", "wrist_disagreement_p95_m", "fingertip_disagreement_p95_m",
+            "orientation_disagreement_p95_deg", "independent_coordinate_disagreement_rad",
+            "unmapped_contact_frames_full_and_coarse", "contact_onset_delta_ms", "contact_impulse_delta_ns",
+        )
+        for field in fields:
+            with self.subTest(field=field, route="static"), self.assertRaisesRegex(ValueError, "Boundary violation"):
+                inspect_source("c3_agents", f"result = {{{field!r}: None}}")
+            with self.subTest(field=field, route="human"), self.assertRaisesRegex(ValueError, "Biomechanical field"):
+                assert_no_biomechanics({"human": [{"quality": {field: None}}]})
+            with self.subTest(field=field, route="robot"), self.assertRaisesRegex(ValueError, "Biomechanical field"):
+                output = json.dumps({"quality": {field: None}})
+                assert_no_biomechanics(json.dumps({"input": [{"output": output}]}))
+
+        public = {"quality": "VALID", "samples": [{"ms": 20}]}
+        inspect_source("c3_agents", f"result = {public!r}")
+        assert_no_biomechanics(public)
+        assert_no_biomechanics(json.dumps(public))
 
     def test_v2_capture_preserves_live_state_and_public_sensor_bytes(self):
         import mujoco as mj
