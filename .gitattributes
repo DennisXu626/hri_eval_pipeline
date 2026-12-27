@@ -7,4 +7,5 @@
 /ops/c2/setup_remote_env.sh text eol=lf
 /ops/c3/serve.sh text eol=lf
 /ops/c3/run_same_node.sh text eol=lf
+/ops/c3/run_same_node_v2.sh text eol=lf
 /ops/c3/rebase_scene_xml.py text eol=lf
