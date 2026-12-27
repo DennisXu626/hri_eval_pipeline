@@ -1,6 +1,7 @@
 """Run the fixed-base C3 benchmark, quote a matrix, or probe provider capabilities."""
 
 import argparse
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from hashlib import sha256
 import json
@@ -38,6 +39,74 @@ def _log_value(value):
     if isinstance(value, tuple):
         return [_log_value(item) for item in value]
     return value
+
+
+@contextmanager
+def capture_demo(platform, storage, scene_name, *, live=False):
+    """Tee detached evidence from the private driver. Preserve both tool return paths."""
+    import mujoco as mj
+    import numpy as np
+    from c3_demo_render import FRAME_MS, Recording, STATE
+
+    model, data = platform._model, platform._data
+    sample, capture = platform._physics_listener, platform.capture
+    cursor = -1.
+    failure = None
+
+    def state_vector():
+        state = np.empty(mj.mj_stateSize(model, STATE))
+        mj.mj_getState(model, data, state, STATE)
+        return state
+
+    recording = Recording(storage, scene_name, state_vector(), model.nu + 7 * model.nmocap)
+
+    def record_step(data):
+        nonlocal cursor
+        ms = round(data.time * 1000)
+        if abs(data.time * 1000 - ms) > 1e-6:
+            raise ValueError("Demo capture requires an exact 1 ms simulation clock")
+        recording.step(ms - 1, np.concatenate((data.ctrl, data.mocap_pos.ravel(), data.mocap_quat.ravel())))
+        if ms % FRAME_MS == 0:
+            recording.tick(ms, state_vector())
+            # Read the actual latency queue at the completed time. Do not
+            # resample contacts or replace the platform's own packet.
+            released = tuple(w for t, w in platform._pads.queue
+                             if cursor < t and t + platform._pads.latency <= ms / 1000 + 1e-10)
+            recording.released(released)
+            if released:
+                cursor = released[-1][0].timestamp_s
+
+    def observe_step(model, data):
+        nonlocal failure
+        if sample is not None:
+            sample(model, data)
+        if failure is None:
+            try:
+                record_step(data)
+            except (OSError, RuntimeError, ValueError) as error:
+                failure = error
+
+    def observe_stereo():
+        nonlocal failure
+        observation = capture()
+        if observation is not None and failure is None:
+            try:
+                recording.capture(observation, circulation="live controller" if live else "scripted controller")
+            except (OSError, RuntimeError, ValueError) as error:
+                failure = error
+        return observation
+
+    platform._physics_listener = observe_step
+    platform.capture = observe_stereo
+    complete = False
+    try:
+        yield
+        complete = not platform._fault
+    finally:
+        platform._physics_listener, platform.capture = sample, capture
+        recording.finish(complete=complete and failure is None)
+    if failure is not None:
+        raise RuntimeError("Private demo recording stopped and was marked incomplete") from failure
 
 
 @dataclass(frozen=True, slots=True)
@@ -368,7 +437,8 @@ def _finish_episode(path, row, frozen, turns, telemetry, score, metrics):
     _checkpoint(path, row, frozen, state="completed", turns=turns, metrics=metrics, artifacts=artifacts)
 
 
-def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, biomechanics=None, human_policy=None):
+def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, biomechanics=None, human_policy=None,
+                          demo_recording=None):
     spec = scenario_spec(row["spec"]["name"], row["spec"]["seed"])
     robot_account = row.get("robot_account_id", row["id"])
     turns, previous = [], None
@@ -395,7 +465,7 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, bio
         if args.backend == "c2c_gpu":
             vision.reset()
         platform_args = {} if human_policy is None else {"human_policy": human_policy}
-        with make_platform(spec, **platform_args) as platform:
+        with make_platform(spec, **platform_args) as platform, ExitStack() as private:
             if scoring_version == "c3_v2" and spec.name not in V2_SCENARIOS:
                 require_head_stereo(platform)
             independent = spec.name in V2_SCENARIOS
@@ -408,6 +478,8 @@ def _run_campaign_episode(path, row, frozen, args, agent, vision, ledger, *, bio
                 safety = SafetyPhysics(platform._model, platform._data)
                 platform._safety_listener = safety
             tools = C3Tools(platform, vision, evaluation=args.backend == "c2c_gpu")
+            if demo_recording is not None:
+                private.enter_context(capture_demo(platform, *demo_recording, live=isinstance(agent, OpenAIC3Agent)))
             for turn in range(tools.tool_limit):
                 if platform.ticks >= tools.sim_tick_limit or monotonic() >= deadline:
                     stop = "clock_budget" if platform.ticks >= tools.sim_tick_limit else "wall_budget"

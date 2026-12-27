@@ -1,0 +1,16 @@
+[video]
+width = 2560
+height = 1440
+fps = 50
+spectator_width = 832
+spectator_height = 468
+bitrate_bps = 10000000
+max_scene_ms = 44000
+max_overview_ms = 140000
+peak_hold_ms = 1000
+
+[storage]
+output = "D:/Logs/HRI-Eval/c3_v2/demo"
+reserve_bytes = 26843545600
+scene_bytes = 1610612736
+package_bytes = 6442450944

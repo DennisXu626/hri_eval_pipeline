@@ -48,7 +48,7 @@ DOMAINS = {
     "PRIVATE_SIMULATION": frozenset({"c3_mujoco", "c3_receiver", "c3_runner", "c3_scenarios"}),
     "PRIVATE_ACTOR": frozenset({"c3_human_llm"}),
     "PRIVATE_EVALUATOR": frozenset({"c3_safety_physics", "c3_biomech", "c3_evaluate", "c3_audit"}),
-    "PRIVATE_VISUALIZATION": frozenset(),  # Reserved for independently reviewed c3_demo_render.
+    "PRIVATE_VISUALIZATION": frozenset({"c3_demo_render"}),
 }
 DOMAIN_OF = {module: domain for domain, modules in DOMAINS.items() for module in modules}
 PUBLIC = DOMAINS["PUBLIC_ROBOT"]
@@ -65,7 +65,7 @@ CROSS_DOMAIN_IMPORTS = {
     "c3_agents": {"c3_budget"},
     "c3_mujoco": {"c3_robot", "c3_contracts"},
     "c3_runner": {"c3_agents", "c3_contracts", "c3_tools", "c3_vision_client", "c3_budget", "c3_audit",
-                  "c3_biomech", "c3_evaluate", "c3_safety_physics"},
+                  "c3_biomech", "c3_evaluate", "c3_safety_physics", "c3_demo_render"},
     "c3_evaluate": {"c3_receiver"},
     "c3_audit": {"c3_agents", "c3_contracts", "c3_human_llm", "c3_mujoco", "c3_receiver", "c3_robot",
                  "c3_runner", "c3_scenarios", "c3_tools", "c3_vision_client"},
@@ -99,6 +99,8 @@ BIOMECH_IMPORTERS = {"c3_evaluate", "c3_runner", "c3_audit"}
 HUMAN_PRIVATE = set("""c3_human_llm human_actor human_mode human_policy human_accounting_mock human_account_id
 _human_script _human_policy _human_clock _own_contact human_script_sha256 future_human_events
 actor_state own_posture own_contact_state remaining_perturbations available_actions script_sha256 reflexes""".split())
+VISUALIZATION_PRIVATE = {"c3_demo_render", "capture_demo", "demo_recording", "recording_manifest",
+                         "spectator", "spectator_state", "spectator_rgb", "demo_state", "demo_recording_path"}
 HUMAN_ONLY_IMPORTS = {"dataclasses", "hashlib", "json", "math", "pathlib", "tomllib", "typing", "c3_budget"}
 IMPORTS = PUBLIC | {"c3_budget"} | set("""ast base64 collections dataclasses functools hashlib http.client http.server io json
 math numpy pathlib PIL re secrets time typing types argparse scipy.spatial.transform hardware_contracts
@@ -166,6 +168,8 @@ def inspect_source(name, text):
             check(not set(value.split(".")) & LEGACY)
             if name == "c3_human_llm":
                 check(value not in {"__import__", "import_module", "eval", "exec", "globals", "*"})
+            if domain in {"PUBLIC_ROBOT", "PRIVATE_ACTOR"}:
+                check(value not in VISUALIZATION_PRIVATE and not value.startswith("c3_demo_render."))
             if public:
                 check(value not in HUMAN_PRIVATE)
                 check(value not in SAFETY_PRIVATE)
@@ -222,7 +226,7 @@ def _assert_excluded_fields(payload, excluded, label, *, json_key=None):
 def assert_public_payload(payload):
     """Check provider inputs and tool results, including embedded JSON."""
     assert_no_biomechanics(payload)
-    _assert_excluded_fields(payload, PRIVATE | SAFETY_PRIVATE | HUMAN_PRIVATE, "Private")
+    _assert_excluded_fields(payload, PRIVATE | SAFETY_PRIVATE | HUMAN_PRIVATE | VISUALIZATION_PRIVATE, "Private")
 
 
 def assert_human_payload(payload, snapshot):
