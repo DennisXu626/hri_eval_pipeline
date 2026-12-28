@@ -14,7 +14,7 @@ import mujoco as mj
 from c3_agents import ROBOT_CONTEXT_V2, MockProviderTransport, OpenAIC3Agent, packed
 from c3_audit import assert_human_payload, assert_public_payload
 from c3_biomech import Biomechanics
-from c3_budget import RoleLimit, usd_to_micro
+from c3_budget import BudgetStop, RoleLimit, usd_to_micro
 from c3_demo_render import GIB, ORIGINAL, RECORDED, Profile, Storage, archive_stereo, file_sha256, json_bytes, verify_manifest
 from c3_evaluate import PhysicsTrace, score_episode
 from c3_human_llm import HumanAction, LiveHumanPolicy, MockHumanTransport, human_profile
@@ -129,7 +129,11 @@ def record_episode(storage, robot_profile, ledger, robot_transport, human_transp
                 if monotonic() >= deadline or platform.ticks >= tools.sim_tick_limit:
                     stop = "wall_budget" if monotonic() >= deadline else "clock_budget"
                     break
-                call = agent.decide(turn, previous, deadline=deadline, now=monotonic)
+                try:
+                    call = agent.decide(turn, previous, deadline=deadline, now=monotonic)
+                except BudgetStop:
+                    stop = "spend_budget"
+                    break
                 previous = dispatch(call.tool, **call.arguments())
                 if previous.call_id != call.call_id:
                     raise ValueError("Robot provider and tool clocks disagree")
