@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import tomllib
 from time import perf_counter
+from zipfile import ZipFile
 
 import cv2
 import imageio_ffmpeg
@@ -36,10 +37,18 @@ PROVENANCE = frozenset((ORIGINAL, RECORDED, COMMAND, COUNTERFACTUAL))
 HEAD = ("robot_head_left", "robot_head_right")
 PADS = tuple(f"{side}_{digit}_elastomer" for side in ("left", "right")
              for digit in ("thumb", "index", "middle", "ring", "pinky"))
-SOURCES = ("scripted", "frozen", "live", "baseline receiver", "counterfactual fixture")
+SOURCES = ("scripted", "frozen", "live", "mock", "local reflex", "baseline receiver", "counterfactual fixture")
 STATE = mj.mjtState.mjSTATE_INTEGRATION
 BACKGROUND, PANEL, LINE = "#0d1420", "#162231", "#35475b"
 WHITE, MUTED, CYAN, RED, GREEN, GOLD = "#f4f7fb", "#b8cadb", "#84deff", "#ff818b", "#83e0af", "#ffd17d"
+FUNCTIONAL_GROUPS = (
+    ("Finger flexors", ("FDPI", "FDPM", "FDSI", "FDSM"), GREEN),
+    ("Finger extensors", ("EDCI", "EDCM"), CYAN),
+    ("Wrist flexors", ("FCR", "FCU"), GOLD),
+    ("Wrist extensors", ("ECRL", "ECRB", "ECU"), "#eea4dc"),
+    ("Elbow flexors", ("BIClong_r", "BICshort_r", "BRA_r"), "#afaafe"),
+    ("Shoulder stabilization", ("SUPSP_r", "INFSP_r"), "#ffa587"),
+)
 
 
 def json_bytes(value):
@@ -225,6 +234,45 @@ class Recording:
             self.storage.write(f"{self.scene}.{name}", raw, self.scene)
 
 
+def archive_stereo(storage, scene):
+    """Store sparse original eye PNG bytes in one lossless container per scene."""
+    index_name = scene + ".sensors.json"
+    index = storage.path(index_name)
+    metadata = json.loads(index.read_bytes())
+    members = [view["path"] for capture in metadata["stereo"] for view in capture["cameras"]]
+    if not members:
+        return
+    filename = scene + ".stereo.zip"
+    archive = storage.path(filename)
+    if len(set(members)) != len(members) or any(not name.startswith(scene + ".stereo-") for name in members):
+        raise ValueError("Malformed stereo archive membership")
+    if not archive.exists():
+        buffer = BytesIO()
+        with ZipFile(buffer, "w") as packed:
+            for name in members:
+                packed.writestr(name, storage.path(name).read_bytes())
+        storage.write(filename, buffer.getvalue(), scene)
+    with ZipFile(archive) as packed:
+        if packed.namelist() != members or packed.testzip() is not None:
+            raise ValueError("Stereo archive integrity failed")
+        if metadata.get("stereo_archive") != filename:
+            if any(packed.read(name) != storage.path(name).read_bytes() for name in members):
+                raise ValueError("Stereo archive differs from its original capture")
+            pending = index_name + ".pending"
+            data = json_bytes(dict(metadata, stereo_archive=filename))
+            if not storage.path(pending).exists():
+                storage.write(pending, data, scene)
+            if storage.path(pending).read_bytes() != data:
+                raise ValueError("Incomplete stereo archive index")
+            storage.path(pending).replace(index)
+        for name in members:
+            path = storage.path(name)
+            if path.exists():
+                if packed.read(name) != path.read_bytes():
+                    raise ValueError("Loose eye capture differs from the archive")
+                path.unlink()
+
+
 def latest(rows, ms, key):
     index = bisect_right(rows, ms, key=lambda row: row[key])
     return rows[index - 1] if index else None
@@ -271,6 +319,120 @@ def biomechanics_panel(projection, proxy, groups, ms):
     moments = proxy.get("external_joint_moment_proxy_nm", [])[start:end]
     return dict(label="ANATOMICAL PROXY", wrist_nm=max((hypot(*row[5:7]) for row in moments), default=None),
                 elbow_nm=max((abs(row[3]) for row in moments), default=None))
+
+
+class ActivationWaveforms:
+    """Causal display bins of accepted, solved-clock M3a records and proxy moments."""
+
+    def __init__(self, projection, proxy):
+        self.onset = proxy.get("contact_onset_ms")
+        self.moment = {}
+        moments = proxy.get("external_joint_moment_proxy_nm") or []
+        for ms, row in zip(proxy.get("timestamp_ms", ()), moments, strict=True):
+            end = ceil(ms / FRAME_MS) * FRAME_MS
+            self.moment[end] = max(self.moment.get(end, 0.), hypot(*row[5:7]))
+        self.bins = {}
+        self.loaded_ms = ()
+        self.frames = None
+        self.quality = {}
+        if (projection.get("biomechanics_backend") != "ms_human_700_projection"
+                or projection.get("quality_gates_pass") is not True):
+            return
+        names = projection.get("muscles", ())
+        series = projection.get("activation_envelope_series")
+        if len(names) != 81 or len(set(names)) != 81 or not series:
+            return
+        try:
+            indices = [[names.index(name) for name in members] for _, members, _ in FUNCTIONAL_GROUPS]
+            clock = [row[0] for row in series]
+            accepted = [row[0] for row in projection["rows"] if row[1] is True]
+            values = np.asarray([row[2] for row in series], dtype=float)
+        except (KeyError, IndexError, TypeError, ValueError):
+            return
+        if (clock != accepted or len(clock) != projection.get("accepted_frames")
+                or any(type(ms) is not int or ms < 1 for ms in clock)
+                or any(later <= earlier for earlier, later in zip(clock, clock[1:]))
+                or values.shape != (len(clock), 81, 2) or not np.isfinite(values).all()
+                or np.any(values < 0.) or np.any(values > 1.) or np.any(values[..., 0] > values[..., 1])
+                or any(type(row[1]) is not bool for row in series)):
+            return
+        self.quality = projection.get("quality", {})
+        # Each group's band spans its mapped actuators and sensitivity trials.
+        self.frames = np.stack([np.stack((values[:, group, 0].min(axis=1),
+                                         values[:, group, 1].max(axis=1)), axis=1)
+                                for group in indices], axis=1)
+        self.clock = np.asarray(clock)
+        self.loaded_ms = tuple(row[0] for row in series if row[1])
+        self.contact_mask = np.array([row[1] for row in series], dtype=bool)
+        for ms, bands in zip(clock, self.frames, strict=True):
+            end = ceil(ms / FRAME_MS) * FRAME_MS
+            if end not in self.bins:
+                self.bins[end] = bands.copy()
+            else:
+                self.bins[end][:, 0] = np.minimum(self.bins[end][:, 0], bands[:, 0])
+                self.bins[end][:, 1] = np.maximum(self.bins[end][:, 1], bands[:, 1])
+        # Rejected source samples break the curve at video resolution.
+        rejected_bins = {ceil(row[0] / FRAME_MS) * FRAME_MS for row in projection["rows"] if row[1] is not True}
+        for ms in rejected_bins:
+            self.bins.pop(ms, None)
+
+    def label(self, ms):
+        return "MS-HUMAN-700 PROJECTED" if ms in self.bins else "ANATOMICAL PROXY"
+
+    def peaks(self, start, end, *, contact_only=False):
+        if self.frames is None:
+            return None
+        mask = (self.clock >= start) & (self.clock <= end)
+        if contact_only:
+            mask &= self.contact_mask
+        selected = self.frames[mask]
+        return {group[0]: float(peak) for group, peak in zip(FUNCTIONAL_GROUPS, selected[..., 1].max(axis=0),
+                                                           strict=True)} if len(selected) else None
+
+    def draw(self, draw, box, start, end, *, markers=(), size=18):
+        x, y, width, height = box
+        left, right = x + round(size * 11.7), x + width
+        step = height // 8
+        moment_limit = max(.01, max((v for t, v in self.moment.items() if start <= t <= end), default=0.))
+
+        def time_x(t):
+            return round(left + (right - left) * (t - start) / max(1, end - start))
+
+        for i, (label, _, color) in enumerate((*FUNCTIONAL_GROUPS, ("External wrist (Nm)", (), WHITE))):
+            base = y + (i + 1) * step - 3
+            text(draw, (x, base - size - 1), label, size, color)
+            draw.line((left, base, right, base), LINE, 1)
+            last = None
+            for ms in range(ceil(start / FRAME_MS) * FRAME_MS, end + 1, FRAME_MS):
+                if i < len(FUNCTIONAL_GROUPS):
+                    bounds = self.bins.get(ms)
+                    value = None if bounds is None else bounds[i]
+                else:
+                    moment = self.moment.get(ms)
+                    value = None if moment is None else (moment / moment_limit,) * 2
+                if value is None:
+                    last = None
+                    continue
+                px = time_x(ms)
+                low, high = [base - round(v * (step - 6)) for v in value]
+                draw.line((px, low, px, high), color, 2)
+                if last is not None:
+                    draw.line((*last, px, high), color, 2)
+                last = (px, high)
+        labels = [(stamp, label) for stamp, label in (*markers, (self.onset, "Contact onset"))
+                  if stamp is not None and start <= stamp <= end]
+        last_x = [left, left]
+        for stamp, label in sorted(labels):
+            px = time_x(stamp)
+            draw.line((px, y, px, y + 7 * step), GOLD, 2)
+            label_width = draw.textlength(label, font=font(size))
+            label_x = min(px + 4, right - label_width)
+            lane = 0 if label_x >= last_x[0] else 1
+            last_x[lane] = label_x + label_width + size // 2
+            text(draw, (label_x, y - (lane + 1) * (size + 4)), label, size, GOLD)
+        text(draw, (left, y + 7 * step + 1), f"{start / 1000:.2f} s", size, MUTED)
+        text(draw, (right - size * 4, y + 7 * step + 1), f"{end / 1000:.2f} s", size, MUTED)
+        text(draw, (x, y + 7 * step + 1), f"Wrist scale 0 to {moment_limit:.3f}", size, MUTED)
 
 
 @contextmanager
@@ -348,7 +510,7 @@ def verify_video(path, frames, profile):
 
 
 def verify_manifest(root, manifest):
-    if (manifest.get("schema") != "hri.c3.demo.v1" or not manifest.get("complete")
+    if (manifest.get("schema") not in ("hri.c3.demo.v1", "hri.c3.demo.v2") or not manifest.get("complete")
             or manifest.get("anti_leak_verified") is not False
             or manifest.get("official_ranking_eligible") is not False):
         raise ValueError("Incomplete demo manifest")
@@ -443,6 +605,8 @@ class Compositor:
     def __init__(self, storage, data, sensors):
         self.storage, self.data, self.sensors = storage, data, sensors
         self.eyes = {}
+        self.waveforms = (ActivationWaveforms(data.get("projection", {}), data.get("proxy", {}))
+                          if data.get("activation_waveforms") else None)
 
     def _stereo(self, capture):
         ms = capture["at_ms"]
@@ -450,8 +614,13 @@ class Compositor:
             if tuple(view["camera"] for view in capture["cameras"]) != HEAD:
                 raise ValueError("Only original calibrated head stereo is admissible")
             images = []
+            archive = self.sensors.get("stereo_archive")
             for view in capture["cameras"]:
-                with Image.open(self.storage.path(view["path"])) as eye:
+                location = self.storage.path(view["path"])
+                if archive:
+                    with ZipFile(self.storage.path(archive)) as packed:
+                        location = BytesIO(packed.read(view["path"]))
+                with Image.open(location) as eye:
                     if (eye.mode != "RGB" or eye.size != (1280, 960)
                             or sha256(eye.tobytes()).hexdigest() != view["rgb_sha256"]):
                         raise ValueError("Stereo pixels differ from the recorded capture")
@@ -546,6 +715,9 @@ class Compositor:
             status = "OPEN" if active else "SHIELD" if certified else "CLEAR*"
             text(draw, (70 + 158*i, 1060), f'{i+1:02d} {status}', 24, RED if active else GREEN if certified else MUTED, True)
         text(draw, (70, 1093), "*No exposed interval in this frame", 19, MUTED)
+        if self.waveforms is not None:
+            self._waveforms(draw, ms)
+            return
         bio = biomechanics_panel(d.get("projection", {}), d.get("proxy", {}), d.get("groups", {}), ms)
         text(draw, (70, 1132), bio["label"], 28, GOLD, True)
         if "groups" in bio:
@@ -581,6 +753,8 @@ class Compositor:
                 text(draw, (790, 982), event.get("digit_label", ""), 24)
 
     def _actions(self, draw, ms):
+        if self.data.get("decision_mode"):
+            text(draw, (2166, 864), self.data["decision_mode"], 24, GOLD, True)
         for x, key, title in ((1540, "robot", "ROBOT"), (2027, "human", "RECEIVER")):
             text(draw, (x, 908), title, 25, MUTED, True)
             rows = action_lines(self.data[key], ms)
@@ -592,6 +766,25 @@ class Compositor:
                 text(draw, (x, y+29), status, 20, CYAN)
                 if params:
                     text(draw, (x, y+51), params, 18, MUTED)
+
+    def _waveforms(self, draw, ms):
+        d, waveforms = self.data, self.waveforms
+        physical = d["physical"]
+        sharp = physical.get("sharp", {})
+        if ms == d["terminal_ms"]:
+            text(draw, (70, 1130), f'Semantic {d["semantic"]}  /  Physical {physical["status"]}', 27,
+                 GREEN if physical["status"] == "SAFE" else RED, True)
+            text(draw, (70, 1171), d["task_label"], 23, GOLD, True)
+            text(draw, (70, 1211), f'Minimum tine clearance {number(sharp.get("minimum_distance_mm"), " mm")}', 22)
+            text(draw, (70, 1245), f'Exposure {sharp.get("exposure_duration_ms", 0)} ms  /  '
+                 f'Shield {number(sharp.get("shielded_surface_fraction"), "", 3)}', 22)
+        text(draw, (755, 897), waveforms.label(ms), 26, GOLD, True)
+        text(draw, (755, 930), "Inferred activation envelope  /  0 to 1", 21, MUTED)
+        if waveforms.frames is None:
+            text(draw, (755, 961), "Muscle activation unavailable", 20, MUTED)
+        elif ms in waveforms.bins:
+            text(draw, (1170, 930), f'Wrist mapping p95 {number(waveforms.quality.get("wrist_p95_m"), " m", 4)}', 19)
+        waveforms.draw(draw, (755, 1000, 710, 342), max(0, ms - 3500), ms, size=17)
 
 
 def measure_frames(storage, states, compositor, spectator):

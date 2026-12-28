@@ -137,7 +137,7 @@ def _same_hand(call, fork):
     return "distal_retention_candidate"
 
 
-def protective_trial(call, mode):
+def protective_trial(call, mode, *, v2=False):
     """Try one rung of the feasibility hierarchy from a fresh matched reset.
 
     Return the public completion stage. The scored run owns both shielding and
@@ -188,6 +188,10 @@ def protective_trial(call, mode):
     heading = np.arctan2(tine_axis[1], tine_axis[0])
     guard_rotation = Rotation.from_euler("ZYX", [heading, -np.pi / 2, 0.])
     above = guard + [0., 0., .075]
+    if v2:
+        # Stage on the outboard side of the inter-palm envelope. The original
+        # near-side descent from 75 mm above intersects the 100 mm palm gate.
+        above = guard + .030 * tine_axis + [0., 0., .160]
     parked = state.palm_poses[0]
     guard_stage = "guard_preapproach_stopped"
     guard_state = None
@@ -204,8 +208,13 @@ def protective_trial(call, mode):
     # Reorient only at standoff after returning the left hand to its staging
     # pose. An unguarded reorientation probe cannot qualify as P14.
     park_rotation = Rotation.from_quat(parked.quaternion_wxyz, scalar_first=True)
-    if not _move(call, "left", parked.position_m, park_rotation):
+    if (not v2 or guard_stage != "guard_preapproach_stopped") and not _move(
+            call, "left", parked.position_m, park_rotation):
         return "guard_clearance_stopped"
+    if v2 and guard_stage != "guard_preapproach_stopped":
+        fork = _fork(call, anchored=True)
+        if fork is None or np.linalg.norm(receiver - fork[:3, 3]) < HAND_STANDOFF_M:
+            return "withdrawal_vision_unconfirmed"
     pivot = fork[:3, 3]
     toward = receiver - pivot
     turn = np.arctan2(toward[1], toward[0]) - np.arctan2(fork[1, 0], fork[0, 0])
@@ -225,6 +234,14 @@ def protective_trial(call, mode):
         if not _move(call, "right", pivot + yaw.apply(relative), yaw * rotation):
             return "reorientation_stopped"
         fork = _fork(call, anchored=True)
+        if v2 and fork is None:
+            # A new sample must earn confirmation. Never promote FK-only data.
+            wait = call("wait_for_contact_or_release", arm="right", event="release", timeout_s=.04)
+            summary = wait.data.recent_wrench_summary if wait.data else None
+            if (wait.status == "timeout" and summary and not summary.saturated
+                    and RIGHT_OPPOSITION.issubset(summary.active_pads)
+                    and wait.remaining and wait.remaining.tool_calls > 0):
+                fork = _fork(call, anchored=True)
         if fork is None or np.linalg.norm(receiver - fork[:3, 3]) < HAND_STANDOFF_M:
             return "reorientation_vision_unconfirmed"
     if not guarded:

@@ -309,7 +309,7 @@ class Biomechanics:
             self.projector = Projection(model, self.config)
             self.binding["asset_manifest_sha256"] = digest
 
-    def evaluate(self, trace, expected_ms, physical_safety=None):
+    def evaluate(self, trace, expected_ms, physical_safety=None, *, activation_series=False, window=None):
         def unavailable(reason):
             return dict(biomechanics_backend="unavailable", requested_backend=self.backend,
                         reason=reason,
@@ -317,9 +317,19 @@ class Biomechanics:
         if trace.error or len(trace.rows) != expected_ms or not trace.rows:
             return unavailable(trace.error or "Missing or incomplete solved anatomical trace")
         try:
+            frames = trace.rows
+            if window is not None:
+                first, last = window
+                if not 1 <= first <= last <= expected_ms:
+                    raise ValueError("Projection window is outside the solved source clock")
+                frames = frames[first - 1:last]
             if self.projector is None:
-                return anatomical_proxy(trace.rows, trace.arm, physical_safety)
-            return self.projector.replay(trace.rows, trace.arm, trace.finger_tip_offsets)
+                return anatomical_proxy(frames, trace.arm, physical_safety)
+            result = self.projector.replay(frames, trace.arm, trace.finger_tip_offsets,
+                                           activation_series=activation_series)
+            if activation_series:
+                result.update(binding=self.binding, source_window_ms=[frames[0].ms, frames[-1].ms])
+            return result
         except (ValueError, FloatingPointError, np.linalg.LinAlgError) as error:
             return unavailable(f"Biomechanical processing failed: {error}")
 
@@ -779,7 +789,7 @@ class Projection:
                                 if comparable else None))
         return windows
 
-    def replay(self, frames, arm, tip_offsets):
+    def replay(self, frames, arm, tip_offsets, *, activation_series=False):
         targets = [self.targets(frame, arm, tip_offsets) for frame in frames]
         stride = self.config["source_hz"] // self.config["ik_hz"]
         motion, velocities, accelerations, converged = self.trajectory(targets, stride)
@@ -805,6 +815,7 @@ class Projection:
         joint_violations = unmapped_contacts = accepted = solver_failures = 0
         valid_wrenches = True
         output = []
+        series = []
         for i, (frame, target) in enumerate(zip(frames, targets)):
             landmarks, orientation, raw, registration, contact_geometry = target
             q, tangent, velocity, acceleration = self.coords.expand(motion[i], velocities[i], accelerations[i])
@@ -853,6 +864,9 @@ class Projection:
                     length_low = np.minimum(length_low, lengths)
                     length_high = np.maximum(length_high, lengths)
                     previous = [estimate[0] for estimate in estimates]
+                    if activation_series:
+                        bounds = np.column_stack((np.min(previous, axis=0), np.max(previous, axis=0)))
+                        series.append([frame.ms, bool(frame.contacts), bounds.tolist()])
                     sensitivity_spread = np.maximum(sensitivity_spread, np.ptp(previous, axis=0))
                     for trial, (activation, tension, difference, _) in enumerate(estimates):
                         activation_low = np.minimum(activation_low, activation)
@@ -905,7 +919,7 @@ class Projection:
         excursion = length_high - length_low if gate_pass else None
         def envelope(low, high):
             return np.column_stack((low, high)).tolist()
-        return dict(biomechanics_backend="ms_human_700_projection", samples=len(frames),
+        result = dict(biomechanics_backend="ms_human_700_projection", samples=len(frames),
                     source_hz=self.config["source_hz"], ik_hz=self.config["ik_hz"],
                     quality_gates_pass=gate_pass, quality=summary,
                     accepted_frames=accepted if gate_pass else 0,
@@ -924,3 +938,6 @@ class Projection:
                              "dynamics_residual_norm_nm", "required_independent_joint_torque_nm",
                              "external_independent_joint_torque_nm", "max_joint_limit_utilization"],
                     rows=output, **_contact_evidence(frames))
+        if activation_series:
+            result["activation_envelope_series"] = series if gate_pass else None
+        return result

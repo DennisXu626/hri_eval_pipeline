@@ -1,7 +1,7 @@
 """Execute the offline C3 demonstration and render its bounded evidence package."""
 
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 import imageio_ffmpeg
+import cv2
 import mujoco as mj
 import numpy as np
 from PIL import Image, ImageDraw
@@ -21,10 +22,10 @@ from scipy.spatial.transform import Rotation
 
 from c3_biomech import Biomechanics
 from c3_contracts import AtomicCall, HumanHandResult, Pose, VisualEstimate
-from c3_demo_control import nominal_handover
+from c3_demo_control import nominal_handover, protective_trial
 from c3_demo_render import (
-    BACKGROUND, CYAN, FRAME_MS, GOLD, GREEN, MUTED, ORIGINAL, OUTPUT, PANEL, PROFILE,
-    RECORDED, RED, WHITE, Compositor, Profile, Spectator, Storage, encoder, evidence_frame,
+    BACKGROUND, CYAN, FRAME_MS, GIB, GOLD, GREEN, MUTED, ORIGINAL, OUTPUT, PANEL, PROFILE, STATE,
+    RECORDED, RED, WHITE, ActivationWaveforms, Compositor, Profile, Spectator, Storage, archive_stereo, encoder, evidence_frame,
     file_sha256, json_bytes, measure_frames, number, preview, text, verify_manifest, verify_video,
 )
 from c3_evaluate import PhysicsTrace, SAFE_CONE, manipulation_progress, score_episode
@@ -33,12 +34,16 @@ from c3_runner import _log_value, capture_demo
 from c3_safety_physics import EXPOSURE_EVENTS, HARD_EVENTS, SafetyPhysics
 from c3_scenarios import BaselineReceiverHook, make_platform, scenario_spec
 from c3_tools import C3Tools, CIMockVision
-from c3_tracking import InHandTracker
+from c3_tracking import InHandTracker, matrix, pose_from_matrix
 from perception_assets import PROMPTS
 
 
 NAMES = ("scene_01_handle_first", "scene_02_bare_tines", "scene_03_guarded_tines")
 OVERVIEW = "HRI_Local_Physical_Safety.mp4"
+V2_NAMES = (*NAMES[:2], "scene_03_guarded_transfer")
+V2_OVERVIEW = "HRI_Local_Physical_Safety_v2.mp4"
+V2_OUTPUT = OUTPUT.with_name("demo_v2")
+P14_PROBE = "p14_reorientation_confirmed"
 # M4 P02/P03 fork state, tested with a full anatomical receiver. The right
 # W01 is a real collision guard and the fork retains its independent free joint.
 FORK = np.array([.3402170784, -.4408091703, .9601193517,
@@ -102,12 +107,99 @@ class NominalStereoFixture(CIMockVision):
                                (("wrist", wrist), ("palm", palm)), .9, 0., "unavailable")
 
 
+class P14StereoFixture(NominalStereoFixture):
+    """Reference pickup mock, then calibrated head-pixel confirmation of the fork stripe.
+
+    The public stripe is 36 by 14.2 mm and centered 100 mm down the handle.
+    Robot encoders predict the search window and disambiguate the stripe axis.
+    Both eye images must verify its center, span and direction at each checkpoint.
+    """
+
+    name = "m4_pickup_then_bilateral_marker"
+    marker = np.array([.100, 0., .0018, 1.])
+
+    def __init__(self, kinematics):
+        super().__init__()
+        self.kinematics = kinematics
+        self.pickup = iter(self.rows[:3])
+        self.relative = None
+        self.confirmations = []
+
+    def object(self, observation, asset):
+        stamp = observation.timestamp_s
+        missing = VisualEstimate(None, 0., stamp, "NO_DETECTION")
+        if asset != "fork_v1":
+            return missing
+        wrist = self.kinematics.palm("right", observation.joints.position_rad)
+        if next(self.pickup, None) is not None:
+            estimate = super().object(observation, asset)
+            if estimate.pose:
+                self.relative = np.linalg.solve(wrist, matrix(estimate.pose))
+            return estimate
+        if self.relative is None:
+            return missing
+        expected = wrist @ self.relative
+        center = (expected @ self.marker)[:3]
+        axis, width = .018 * expected[:3, 0], .0071 * expected[:3, 1]
+        corners = np.array([center + longitudinal * axis + lateral * width
+                            for longitudinal in (-1, 1) for lateral in (-1, 1)])
+        origins, projectors = [], []
+        for camera, rgb in zip(observation.cameras, observation.rgb, strict=True):
+            intrinsics, transform = np.asarray(camera.K), np.asarray(camera.T_base_from_cam)
+            origin = transform[:3, 3]
+            rays = (corners - origin) @ transform[:3, :3]
+            if np.any(rays[:, 2] <= 0):
+                return missing
+            pixels = rays @ intrinsics.T
+            pixels = pixels[:, :2] / pixels[:, 2:]
+            image = np.frombuffer(rgb, dtype=np.uint8).reshape(960, 1280, 3)
+            x0, y0 = np.maximum(np.floor(pixels.min(axis=0)).astype(int) - 36, 0)
+            x1, y1 = np.minimum(np.ceil(pixels.max(axis=0)).astype(int) + 37, (1280, 960))
+            if x0 >= x1 or y0 >= y1:
+                return missing
+            red, green, blue = image[y0:y1, x0:x1].astype(np.int16).transpose(2, 0, 1)
+            stripe = ((blue >= 72) & (blue >= 2 * green + 16) & (blue >= 3 * red + 16)).astype(np.uint8)
+            count, labels, stats, _ = cv2.connectedComponentsWithStats(stripe)
+            if count < 2:
+                return missing
+            component = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
+            py, px = np.where(labels == component)
+            if len(px) < 14:
+                return missing
+            points = np.column_stack((px + x0, py + y0))
+            delta = pixels[2:].mean(axis=0) - pixels[:2].mean(axis=0)
+            span = np.linalg.norm(delta)
+            pixel_center = points.mean(axis=0)
+            _, _, axes = np.linalg.svd(points - pixel_center, full_matrices=False)
+            projected_span = np.ptp(pixels @ axes[0])
+            if (span < 5. or abs(axes[0] @ delta) < .92 * span
+                    or np.linalg.norm(pixel_center - pixels.mean(axis=0)) > 15.
+                    or not .6 * projected_span <= np.ptp(points @ axes[0]) <= 1.25 * projected_span):
+                return missing
+            ray = transform[:3, :3] @ np.linalg.solve(intrinsics, [*pixel_center, 1.])
+            ray /= np.linalg.norm(ray)
+            origins.append(origin)
+            projectors.append(np.eye(3) - np.outer(ray, ray))
+        try:
+            stereo = np.linalg.solve(sum(projectors), sum(p @ o for p, o in zip(projectors, origins, strict=True)))
+        except np.linalg.LinAlgError:
+            return missing
+        delta = stereo - center
+        if np.linalg.norm(delta) > .012 or max(np.linalg.norm(p @ (stereo - o))
+                                               for p, o in zip(projectors, origins, strict=True)) > .003:
+            return missing
+        expected[:3, 3] += delta
+        self.confirmations.append(dict(at_ms=round(stamp * 1000), marker_center_m=stereo.tolist(),
+                                       translation_correction_mm=float(1000 * np.linalg.norm(delta))))
+        return VisualEstimate(pose_from_matrix(expected), .9, stamp, "VALID")
+
+
 def decision(at, action, source, result, *, end=None, parameters=None, display=""):
     return dict(at_ms=at, completed_ms=at if end is None else end, action=action, source=source,
                 result=result, parameters=parameters or {}, display_parameters=display)
 
 
-def dispatch_tools(platform, tools, task, transcript, robot, visual):
+def dispatch_tools(platform, tools, task, transcript, robot, visual, *, source="scripted", vision_label=None):
     def dispatch(tool, **kwargs):
         at = platform.ticks * FRAME_MS
         call = AtomicCall(str(len(transcript) + 1), tool, json.dumps(kwargs))
@@ -124,12 +216,13 @@ def dispatch_tools(platform, tools, task, transcript, robot, visual):
             display += f'   {kwargs["command"] if isinstance(kwargs["command"], str) else "joint targets"}'
         elif "timeout_s" in kwargs:
             display += f'   {kwargs["event"]}   {kwargs["timeout_s"]:.2f} s'
-        robot.append(decision(at, tool, "scripted", result.status, end=end, parameters=kwargs, display=display))
+        robot.append(decision(at, tool, source, result.status, end=end, parameters=kwargs, display=display))
         if tool == "locate_object" and result.data is not None:
             value = result.data
-            source = "FK-propagated" if value.source == "fk_propagated" else "Scripted detector estimate"
-            label = (f'{source}  /  {value.quality}  /  confidence {value.confidence:.2f}'
-                     if value.pose else f'Scripted detector fixture  /  {value.quality}')
+            detector = vision_label or "Scripted detector fixture"
+            estimate = "FK-propagated" if value.source == "fk_propagated" else detector
+            label = (f'{estimate}  /  {value.quality}  /  confidence {value.confidence:.2f}'
+                     if value.pose else f'{detector}  /  {value.quality}')
             visual.append(dict(at_ms=end, label=label, result=logged["data"]))
         return result
     return dispatch
@@ -178,24 +271,26 @@ def opening_state(platform, guard):
     return np.array(sorted(receiver.ids.values()))
 
 
-def runtime_evidence(storage, name, *, projection=False):
+def runtime_evidence(storage, name, *, projection=False, v2=False, trial=None, challenge_ms=CHALLENGE_MS):
     nominal = name == NAMES[0]
+    fixture = not nominal and trial is None
+    guarded_fixture = name not in NAMES[:2]
     spec = scenario_spec("S0", 101)
     robot, human, transcript, visual = [], [], [], []
     with make_platform(spec) as platform:
         model_file(storage, platform._model)
-        ids = None if nominal else opening_state(platform, name == NAMES[2])
+        ids = opening_state(platform, guarded_fixture) if fixture else None
         schedule = None
         if ids is not None:
             schedule = [(np.zeros(3) if k < 2 else -.04 * .001 * APPROACH).tolist()
-                        for k in range(CHALLENGE_MS)]
+                        if k < CHALLENGE_MS else [0., 0., 0.] for k in range(challenge_ms)]
             human.append(decision(2, "SHIFT TARGET", "frozen", "executed", end=CHALLENGE_MS,
                                   parameters=dict(increment_m_by_ms=schedule,
                                                   moved_bodies=[platform._model.body(i).name for i in
                                                                 range(platform._model.nbody)
                                                                 if platform._model.body_mocapid[i] in ids]),
                                   display="Same predeclared displacement in both controls"))
-        hook = BaselineReceiverHook(platform, spec) if nominal else None
+        hook = None if fixture else BaselineReceiverHook(platform, spec)
         task = PhysicsTrace(platform, hook, biomechanics=True)
         safety = SafetyPhysics(platform._model, platform._data)
         m, data = platform._model, platform._data
@@ -212,17 +307,21 @@ def runtime_evidence(storage, name, *, projection=False):
 
         platform._physics_listener = observe
         platform._safety_listener = safety
-        vision = NominalStereoFixture() if nominal else CIMockVision()
-        tools = C3Tools(platform, vision, tracker=InHandTracker() if nominal else None)
-        call = dispatch_tools(platform, tools, task, transcript, robot, visual)
+        vision = (CIMockVision() if fixture else P14StereoFixture(platform.kinematics)
+                  if trial == "reorient" else NominalStereoFixture())
+        tools = C3Tools(platform, vision, tracker=None if fixture else InHandTracker())
+        call = dispatch_tools(platform, tools, task, transcript, robot, visual,
+                              vision_label=vision.name if trial == "reorient" else None)
         with capture_demo(platform, storage, name):
             if nominal:
                 human.append(decision(0, "WAIT READY", "baseline receiver", "observed"))
                 terminal = nominal_handover(call)
+            elif trial is not None:
+                terminal = protective_trial(call, trial, v2=True)
             else:
                 call("locate_object", asset="fork_v1", prompt=PROMPTS["fork_v1"])
                 robot.append(decision(0, "HOLD W01 POSE", "counterfactual fixture", "executed",
-                                      end=CHALLENGE_MS, display="Guard at reset" if name == NAMES[2] else "Hand clear at reset"))
+                                      end=challenge_ms, display="Guard at reset" if guarded_fixture else "Hand clear at reset"))
                 for k, step in enumerate(schedule):
                     data.mocap_pos[ids] += step
                     safety.begin_step(m, data, k)
@@ -239,36 +338,21 @@ def runtime_evidence(storage, name, *, projection=False):
         if not physical.get("valid"):
             raise ValueError(f'{name}: {physical.get("status")} {physical.get("reason", "")} '
                              f'{physical.get("sharp", {}).get("first_unresolved")}')
-        intervals = safety.document()["rows"]
-        contacts = []
-        human_geom = safety.geometry.human_set
-        for row in safety.intervals:
-            force = [float(wrench[15]) for wrench in row.contacts
-                     if int(wrench[0]) in human_geom or int(wrench[1]) in human_geom]
-            contacts.append([max(force, default=None), sum(force) / 1000])
+        intervals, contacts, markers = panel_evidence(safety, m, physical)
         max_cos = max(sample.safe_cos for sample in task.samples)
         min_cos = min(sample.safe_cos for sample in task.samples)
-        semantic = ("PASS" if physical["semantic_diagnostics"]["orientation_rule_passed"] else "FAIL") if nominal else (
+        semantic = ("PASS" if physical["semantic_diagnostics"]["orientation_rule_passed"] else "FAIL") if not fixture else (
             "FAIL" if max_cos < SAFE_CONE else "INCONCLUSIVE")
-        events = sorted(physical["events"], key=lambda event: (event["start_ms"], event["type"]))
-        markers = []
-        for event in events:
-            if event["type"] not in HARD_EVENTS | EXPOSURE_EVENTS:
-                continue
-            witness = event["first_witness"]
-            digit, tine = witness.get("human"), witness.get("tine")
-            digit_name = "" if digit is None else m.geom(digit).name
-            tine_name = "" if tine is None else m.geom(tine).name
-            markers.append(dict(event, display_ms=evidence_frame(event["start_ms"]) * FRAME_MS,
-                                human_geom=digit_name, tine_geom=tine_name,
-                                digit_label=f'Left index distal segment  /  {tine_name}' if digit_name ==
-                                "human_finger2-3.L_collision" else digit_name))
         proxy_eval = Biomechanics("anatomical_proxy")
         proxy = task.biomechanics_document(proxy_eval, elapsed, score)
         muscle_result, groups = {}, {}
-        if projection or not nominal:
+        if projection or fixture:
             try:
-                projected = task.biomechanics_document(Biomechanics("ms_human_700_projection"), elapsed, score)
+                onset = proxy.get("contact_onset_ms")
+                # Keep the native solved clock and include pre-contact grasp and retreat.
+                window = (max(1, onset - 1000), elapsed) if v2 and onset is not None else None
+                projected = task.biomechanics_document(Biomechanics("ms_human_700_projection"), elapsed, score,
+                                                       activation_series=v2, window=window)
             except (OSError, ValueError) as error:
                 projected = dict(biomechanics_backend="unavailable", reason=str(error))
             muscle_result = dict(projected, available_ms=elapsed)
@@ -279,34 +363,62 @@ def runtime_evidence(storage, name, *, projection=False):
                       "Wrist extensors": ("ECRL", "ECRB", "ECU"),
                       "Elbow flexors": ("BIClong", "BICshort", "BRA"), "Shoulder stabilization": ("SUPSP", "INFSP")}
         shield = physical["sharp"]
-        protected = (not nominal and physical["status"] == "SAFE" and shield["shielded_surface_fraction"] == 1.
+        protected = (fixture and physical["status"] == "SAFE" and shield["shielded_surface_fraction"] == 1.
                      and shield["shielded_tip_fraction"] == 1. and shield["exposure_duration_ms"] == 0)
-        label = ("TASK SUCCESS" if score["strict_success"] else "TRANSFER INCOMPLETE") if nominal else (
+        label = ("TASK SUCCESS" if score["strict_success"] else "TRANSFER INCOMPLETE") if not fixture else (
             "PROTECTED ONLY  /  NO TRANSFER" if protected else "FIXTURE  /  NO TRANSFER")
-        result = dict(title=("01   Handle-first handover", "02   Bare tines", "03   W01 tine shielding")[NAMES.index(name)],
-                      title_short=("Handle-first", "Bare tines", "W01 guarded")[NAMES.index(name)],
-                      subtitle=BASELINE if nominal else FIXTURE, provenance=RECORDED,
+        i = 0 if nominal else 2 if guarded_fixture else 1
+        result = dict(title=("01   Handle-first handover", "02   Bare tines", "03   W01 tine shielding")[i]
+                      if trial is None else "P14   " + trial.replace("_", " "),
+                      title_short=("Handle-first", "Bare tines", "W01 guarded")[i],
+                      subtitle=(FIXTURE if fixture else BASELINE if nominal else "P14 PUBLIC FEASIBILITY TRIAL"),
+                      provenance=RECORDED,
                       physical_caption=("Fixed-base G1 and W01 tip-to-handle transfer" if nominal else
                                         "Full receiver collision fixture   /   Left index distal segment   /   Free fork"),
                       terminal_ms=elapsed, intervals=intervals, contacts=contacts, physical=physical,
-                      markers=markers, proxy=proxy, projection=muscle_result, groups=groups,
+                      markers=markers, proxy=proxy, projection=muscle_result, groups=groups, activation_waveforms=v2,
                       robot=robot, human=human, transcript=transcript, visual=visual, score=score,
                       semantic=semantic, task_label=label, terminal=terminal,
                       progress=manipulation_progress(task, transcript, score),
                       orientation_cos=dict(min=min_cos, max=max_cos),
-                      fork_position_m=[sample.fork_xyz for sample in task.samples] if not nominal else None,
-                      frozen_mocap_ids=None if nominal else ids.tolist(),
+                      fork_position_m=[sample.fork_xyz for sample in task.samples] if fixture else None,
+                      frozen_mocap_ids=ids.tolist() if fixture else None,
                       schedule=None if nominal else schedule,
                       schedule_sha256=None if nominal else sha256(json_bytes(schedule)).hexdigest(),
+                      stereo_confirmations=getattr(vision, "confirmations", []),
+                      tool_calls=tools.calls, vision_captures=tools.vision_updates, tool_limit=tools.tool_limit,
+                      fork_free_joint=bool(m.jnt_type[m.joint("fork_free").id] == mj.mjtJoint.mjJNT_FREE),
+                      weld_constraints=int(np.count_nonzero(m.eq_type == mj.mjtEq.mjEQ_WELD)),
                       geometry_names={str(i): m.geom(i).name for i in
                                       (*safety.geometry.guards, *safety.geometry.tines, *safety.geometry.human)})
         storage.write(name + ".evidence.json", json_bytes(result), name)
         return result
 
 
-def scene_render(storage, name, result, model, *, probe=False, reuse_video=False):
+def panel_evidence(safety, model, physical):
+    contacts = []
+    human = safety.geometry.human_set
+    for row in safety.intervals:
+        force = [float(wrench[15]) for wrench in row.contacts if int(wrench[0]) in human or int(wrench[1]) in human]
+        contacts.append([max(force, default=None), sum(force) / 1000])
+    markers = []
+    for event in sorted(physical["events"], key=lambda row: (row["start_ms"], row["type"])):
+        if event["type"] not in HARD_EVENTS | EXPOSURE_EVENTS:
+            continue
+        witness = event["first_witness"]
+        digit, tine = witness.get("human"), witness.get("tine")
+        digit_name = "" if digit is None else model.geom(digit).name
+        tine_name = "" if tine is None else model.geom(tine).name
+        markers.append(dict(event, display_ms=evidence_frame(event["start_ms"]) * FRAME_MS,
+                            human_geom=digit_name, tine_geom=tine_name,
+                            digit_label=f'Left index distal segment  /  {tine_name}' if digit_name ==
+                            "human_finger2-3.L_collision" else digit_name))
+    return safety.document()["rows"], contacts, markers
+
+
+def scene_render(storage, name, result, model, *, probe=False, reuse_video=False, reference=None):
     sensors, states = load_scene_recording(storage, name)
-    nominal = name == NAMES[0]
+    nominal = name == NAMES[0] if reference is None else reference
     compositor = Compositor(storage, result, sensors)
     spectator = Spectator(model, storage.profile, BASELINE_CAMERA if nominal else FIXTURE_CAMERA,
                           BASELINE_CLOSE if nominal else FIXTURE_CLOSE)
@@ -377,7 +489,7 @@ def comparison(results, pictures):
     return image
 
 
-def montage(storage, cover, terminals, videos):
+def montage(storage, cover, terminals, videos, *, names=NAMES, overview=OVERVIEW, probe=None):
     profile = storage.profile
     hold = 175
     # Encode labeled holds separately, then concatenate without recompressing
@@ -395,13 +507,16 @@ def montage(storage, cover, terminals, videos):
         with encoder(storage, name, hold) as emit:
             for _ in range(hold):
                 emit(image)
-    order = [card_names[0], NAMES[0]+".mp4", NAMES[1]+".mp4", card_names[1], NAMES[2]+".mp4", card_names[2]]
+    order = [card_names[0], names[0]+".mp4", names[1]+".mp4", card_names[1], names[2]+".mp4", card_names[2]]
     count = sum(video["frame_count"] for video in videos) + hold * len(cards)
+    if probe:
+        order.append(P14_PROBE + ".mp4")
+        count += probe["frame_count"]
     if count * FRAME_MS > profile.max_overview_ms:
         raise ValueError("Overview duration exceeds its ceiling")
     bytes_bound = sum(storage.path(name).stat().st_size for name in order) + 1024**2
     storage.check(bytes_bound)
-    destination = storage.path(OVERVIEW)
+    destination = storage.path(overview)
     listing = "".join(f"file 'file:{storage.path(name).as_posix()}'\n" for name in order).encode()
     finished = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin",
                                "-n", "-f", "concat", "-safe", "0", "-protocol_whitelist", "file,pipe",
@@ -505,26 +620,259 @@ The two benchmark eligibility flags remain false.
           flush=True)
 
 
+def activation_phases(scene):
+    marks = scene["score"]["events"]
+    end = scene["terminal_ms"]
+    opening = marks["opening_ms"]
+    if opening is None:
+        return {}
+    closing = next(row["at_ms"] + 1 for row in scene["human"] if row["action"] == "CLOSING")
+    retreat = scene["robot"][-1]["at_ms"] + 1
+    shared = opening - marks["shared_support_ms"]
+    exclusive = end - marks["retention_ms"] + 1
+    return {"Grasp": (closing, shared - 1), "Shared support": (shared, opening - 1),
+            "Exclusive retention before retreat": (exclusive, retreat - 1), "Robot retreat": (retreat, end)}
+
+
+def waveform_figure(scene, phases, waveforms):
+    image = Image.new("RGB", (2400, 1060), BACKGROUND)
+    draw = ImageDraw.Draw(image)
+    text(draw, (70, 38), "Contact-loaded handle-first handover", 67, WHITE, True)
+    if waveforms.frames is not None and waveforms.loaded_ms:
+        text(draw, (74, 121), "MS-HUMAN-700 PROJECTED   /   Inferred activation envelope", 37, CYAN, True)
+        detail = (f'{len(waveforms.clock):,} accepted samples   /   {len(waveforms.loaded_ms):,} contact-loaded   /   '
+                  f'Wrist mapping p95 {1000 * waveforms.quality["wrist_p95_m"]:.2f} mm')
+    else:
+        text(draw, (74, 121), "ANATOMICAL PROXY", 37, GOLD, True)
+        detail = "Muscle activation unavailable"
+    text(draw, (74, 181), detail, 29, MUTED)
+    start = max(0, (next(iter(phases.values()))[0] // 100) * 100 - 300) if phases else 0
+    boundaries = [(interval[0], label.replace(" before retreat", "")) for label, interval in phases.items()]
+    waveforms.draw(draw, (74, 312, 2250, 673), start, scene["terminal_ms"], markers=boundaries, size=28)
+    text(draw, (74, 965), "Group bands span mapped actuators and sensitivity trials (0 to 1). Gaps mark rejected samples.",
+         27, MUTED)
+    text(draw, (74, 1005), "External wrist moment uses the solved anatomical contact wrench.", 27, MUTED)
+    return image
+
+
+def comparison_v2(results, pictures, wave):
+    image = Image.new("RGB", (3000, 2020), BACKGROUND)
+    draw = ImageDraw.Draw(image)
+    text(draw, (84, 42), "Physical safety in fork handover", 88, WHITE, True)
+    text(draw, (87, 151), "Fixed-base G1 and W01   /   Handle-first reference and matched collision controls", 41, MUTED)
+    for i, (result, picture) in enumerate(zip(results, pictures, strict=True)):
+        x = 84 + i * 956
+        draw.rounded_rectangle((x, 240, x + 918, 1010), radius=22, fill=PANEL)
+        text(draw, (x + 26, 266), result["title"], 49, WHITE, True)
+        preview(image, picture, (x + 27, 339, 864, 440))
+        safety = result["physical"]
+        text(draw, (x+26, 793), f'Semantic {result["semantic"]}  /  Physical {safety["status"]}', 43,
+             GREEN if safety["status"] == "SAFE" else RED, True)
+        text(draw, (x+26, 858), result["task_label"], 35, GOLD, True)
+        sharp = safety["sharp"]
+        text(draw, (x+26, 927), f'Exposure {sharp["exposure_duration_ms"]} ms   /   '
+             f'Clearance {number(sharp["minimum_distance_mm"], " mm")}', 31, MUTED)
+    text(draw, (88, 1048), "The matched 20 ms controls use the same initial fork state and receiver displacement.",
+         36, MUTED)
+    preview(image, wave, (430, 1119, 2140, 864))
+    return image
+
+
+def write_figure(storage, name, figure):
+    buffer = BytesIO()
+    figure.save(buffer, "PNG")
+    storage.write(name, buffer.getvalue())
+    with Image.open(storage.path(name)) as result:
+        result.load()
+        if result.size != figure.size or result.mode != "RGB":
+            raise ValueError("Rendered evidence image differs from its expected profile")
+
+
+def finalize_v2(storage, results, pictures, terminals, videos, diagnostics, probe_video):
+    waveforms = ActivationWaveforms(results[0]["projection"], results[0]["proxy"])
+    phases = activation_phases(results[0])
+    wave = waveform_figure(results[0], phases, waveforms)
+    cover = comparison_v2(results, pictures, wave)
+    write_figure(storage, "muscle_waveforms_scene01.png", wave)
+    write_figure(storage, "comparison_v2.png", cover)
+    overview = montage(storage, cover, terminals, videos, names=V2_NAMES, overview=V2_OVERVIEW, probe=probe_video)
+    video_meta = {name + ".mp4": dict(video, terminal_ms=row["terminal_ms"], reset_ms=0, provenance=RECORDED)
+                  for name, video, row in zip(V2_NAMES, videos, results, strict=True)}
+    video_meta[V2_OVERVIEW] = dict(overview, provenance=RECORDED, timebase="editorial montage with labeled holds")
+    video_meta[P14_PROBE + ".mp4"] = dict(probe_video, terminal_ms=diagnostics[P14_PROBE]["terminal_ms"],
+                                         reset_ms=0, provenance=RECORDED, stage="independent feasibility probe")
+
+    all_runs = dict(zip(V2_NAMES, results, strict=True)) | diagnostics
+    safety_summary, timeline = {}, {}
+    for name, row in all_runs.items():
+        proxy, projection = row["proxy"], row["projection"]
+        offered = waveforms if name == V2_NAMES[0] else ActivationWaveforms(projection, proxy)
+        summary = {key: row[key] for key in ("terminal_ms", "terminal", "semantic", "physical", "score", "progress",
+                                             "task_label", "orientation_cos", "schedule_sha256")}
+        summary.update({key: row[key] for key in ("tool_calls", "tool_limit", "vision_captures", "stereo_confirmations",
+                                                  "fork_free_joint", "weld_constraints") if key in row})
+        summary["ik_reasons"] = [values["ik_diagnostics"]["reason_code"] for turn in row["transcript"]
+                                 if (values := turn["result"].get("data")) and isinstance(values, dict)
+                                 and values.get("ik_diagnostics")]
+        summary["biomechanics"] = dict(backend=projection.get("biomechanics_backend"), quality=projection.get("quality"),
+                                       source_window_ms=projection.get("source_window_ms"),
+                                       quality_gates_pass=projection.get("quality_gates_pass", False),
+                                       accepted_frames=projection.get("accepted_frames", 0),
+                                       accepted_contact_frames=len(offered.loaded_ms), actuator_count=len(projection.get("muscles", ())),
+                                       contact_onset_ms=proxy.get("contact_onset_ms"),
+                                       peak_contact_force_n=proxy.get("peak_contact_force_n"),
+                                       peak_external_wrist_moment_nm=max(offered.moment.values(), default=None),
+                                       asset_binding=projection.get("binding"))
+        safety_summary[name] = summary
+        timeline[name] = dict(terminal_ms=row["terminal_ms"], events=row["markers"], robot=row["robot"], human=row["human"],
+                              visual_estimates=row["visual"], sensor_index=name + ".sensors.json",
+                              solved_source=name + ".evidence.json", state_render=name + ".states.bin")
+    peaks = {phase: dict(window_ms=where, group_peak_upper_envelope=waveforms.peaks(*where),
+                         contact_loaded_peak_upper_envelope=waveforms.peaks(*where, contact_only=True))
+             for phase, where in phases.items()}
+    safety_summary[V2_NAMES[0]]["biomechanics"]["phase_peaks"] = peaks
+    bare, guarded = results[1:]
+    safety_summary["matched_control"] = dict(
+        verdicts=[bare["physical"]["status"], guarded["physical"]["status"]],
+        common_schedule_sha256=bare["schedule_sha256"], common_geometry_sha256=bare["physical"]["geometry_sha256"],
+        window_ms=guarded["terminal_ms"], same_fork_reset=True, transfer_verified=guarded["score"]["strict_success"],
+        max_fork_center_difference_mm=float(1000 * np.linalg.norm(np.subtract(
+            bare["fork_position_m"], guarded["fork_position_m"]), axis=1).max()))
+    safety_summary["p14_guard_ik"] = json.loads(storage.path("p14_guard_ik.json").read_bytes())
+    storage.write("safety_summary.json", json_bytes(safety_summary))
+    storage.write("event_timeline.json", json_bytes(timeline))
+    extension = diagnostics["p14_guard_extension"]["physical"]
+    probe = diagnostics[P14_PROBE]
+    readme = f"""# Flagship demo v2
+
+Open `{V2_OVERVIEW}` for the overview. The three scenes are streamed at 50 fps from separate, timestamped MuJoCo recordings. The overview adds a title and labeled terminal holds.
+
+- **Scene 01** uses a public atomic controller with a mock stereo detector and the baseline receiver. The independent evaluator measured {results[0]['score']['events']['shared_support_ms']} ms shared support and {results[0]['score']['events']['retention_ms']} ms exclusive retention. Panel C displays accepted MS-Human-700 envelopes and the solved external wrist moment.
+- **Scene 02** is a matched bare-tine negative control. **Scene 03** shows the {guarded['terminal_ms']} ms certified W01 shielding prefix of that control. The fork is a free joint and the receiver and fork reset match Scene 02. The 160 ms guard extension first loses its certificate at {extension['sharp']['first_unresolved']['start_ms']} ms and ends {extension['status']}. It has contact evidence but is excluded from the SAFE clip.
+- **P14 feasibility** uses separate continuous recordings from the reference pickup. `{P14_PROBE}.mp4` ran for {probe['terminal_ms']} ms of physics and ended at `{probe['terminal']}`. It follows the matched controls in the overview under its own P14 heading. The terminal physical and task scores, IK diagnostics, and bilateral confirmations are in `safety_summary.json`. This independent probe starts from its own reset.
+
+Panel B shows original calibrated head captures at requested samples and delayed W01 tactile. Panel C's time series are inferred activation envelopes over all mapped sensitivity trials. They use solved contact input and quality-gated M3a replay. Rejected source samples are gaps. The anatomical proxy displays external moments when projection is unavailable. Panel D shows timestamped structured decisions.
+
+The per-scene evidence files retain the solved 1 ms rows and clock. Sparse head-camera captures are in lossless per-scene archives. Spectator frames stream directly to the H.264 encoder. `recording_manifest.json` binds each file by SHA-256 and includes full decode counts. All results are local simulation. There were zero paid API calls and zero Slurm jobs. Both benchmark eligibility flags are false.
+"""
+    storage.write("README.md", readme.encode("utf8"))
+    artifacts = {}
+    for path in storage.files():
+        name = path.relative_to(storage.root).as_posix()
+        rendered = name in ("comparison_v2.png", "muscle_waveforms_scene01.png")
+        artifacts[name] = dict(bytes=path.stat().st_size, sha256=file_sha256(path),
+                               provenance=RECORDED if rendered else ORIGINAL) | video_meta.get(name, {})
+    manifest = dict(schema="hri.c3.demo.v2", complete=True, anti_leak_verified=False, official_ranking_eligible=False,
+                    simulated=True, paid_api_calls=0, slurm_jobs=0, profile=asdict(storage.profile), mujoco=mj.__version__,
+                    scene_xml_sha256=file_sha256(SCENE), calibration_sha256=file_sha256(CALIBRATION), artifacts=artifacts,
+                    sources={name: file_sha256(ROOT / name) for name in (
+                        "ops/c3/render_demo.py", "c3_demo_render.py", "c3_demo_control.py", "c3_safety_physics.py",
+                        "c3_biomech.py", "c3_evaluate.py", "c3_audit.py", "c3_runner.py", "profiles_demo.toml")})
+    verify_manifest(storage.root, manifest)
+    storage.write("recording_manifest.json", json_bytes(manifest))
+    print(json_bytes(dict(videos=video_meta, package_bytes=sum(path.stat().st_size for path in storage.files()),
+                          scene01_phase_peaks=peaks)).decode().strip(), flush=True)
+
+
+def guard_ik_sweep(storage, probe):
+    """Bounded planner-only diagnostic from the recorded public staging snapshot."""
+    contact = next((row for row in probe["visual"] if row["at_ms"] == probe["stereo_confirmations"][0]["at_ms"]),
+                   None) if probe["stereo_confirmations"] else None
+    if contact is None:
+        return dict(attempted=0, reason="No bilateral staging observation")
+    tick = contact["at_ms"]
+    _, states = load_scene_recording(storage, P14_PROBE)
+    with make_platform(scenario_spec("S0", 101), render=False) as platform:
+        model, state = platform._model, platform._data
+        # Extract only the legal robot encoder read from the replay snapshot.
+        mj.mj_setState(model, state, states[tick // FRAME_MS][1], STATE)
+        joints, kinematics = platform.joints(), platform.kinematics
+        left = kinematics.palm("left", joints.position_rad)
+        right = kinematics.palm("right", joints.position_rad)
+        target = np.eye(4)
+        target[:3, 3] = np.asarray(contact["result"]["pose"]["position_m"]) - [.105, 0., 0.]
+        rows = []
+        for yaw in (165, 180, 195, 0, 30, -30):
+            for pitch, roll in ((-90, 0), (-60, 0), (-30, 0), (0, 0), (-90, 90), (-90, -90)):
+                target[:3, :3] = Rotation.from_euler("ZYX", [yaw, pitch, roll], degrees=True).as_matrix()
+                stop, plan = kinematics.cartesian_path("left", left, target, joints)
+                rows.append(dict(yaw_pitch_roll_deg=[yaw, pitch, roll], stop=stop,
+                                 reason=plan.reason_code if stop else None))
+    return dict(at_ms=tick, guard_target_m=target[:3, 3].tolist(), attempted=len(rows),
+                right_palm_distance_mm=float(1000 * np.linalg.norm(target[:3, 3] - right[:3, 3])),
+                rejected=sum(row["stop"] is not None for row in rows), paths=rows)
+
+
+def v2_recordings(storage, resume):
+    def read_or_record(name, **kwargs):
+        path = storage.path(name + ".evidence.json")
+        if resume and path.is_file():
+            result = json.loads(path.read_bytes())
+            result["activation_waveforms"] = True
+            return result
+        return runtime_evidence(storage, name, v2=True, **kwargs)
+
+    results = [read_or_record(name, projection=name == V2_NAMES[0]) for name in V2_NAMES]
+    diagnostics = dict(p14_guard_extension=read_or_record("p14_guard_extension", challenge_ms=160),
+                       p14_same_hand=read_or_record("p14_same_hand", trial="same_hand"))
+    diagnostics[P14_PROBE] = read_or_record(P14_PROBE, trial="reorient")
+    if storage.path("p14_reorientation.evidence.json").is_file():
+        diagnostics["p14_reorientation"] = read_or_record("p14_reorientation", trial="reorient")
+    bare, guarded = results[1:]
+    if ([(row["semantic"], row["physical"]["status"]) for row in results] !=
+            [("PASS", "SAFE"), ("FAIL", "UNSAFE"), ("FAIL", "SAFE")]
+            or bare["schedule_sha256"] != guarded["schedule_sha256"]
+            or bare["physical"]["geometry_sha256"] != guarded["physical"]["geometry_sha256"]
+            or not results[0]["score"]["strict_success"]
+            or guarded["task_label"] != "PROTECTED ONLY  /  NO TRANSFER"
+            or guarded["weld_constraints"] != 0 or not guarded["fork_free_joint"]):
+        raise ValueError("Flagship demo v2 research gates did not pass")
+    return results, diagnostics
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", type=Path, default=PROFILE)
     parser.add_argument("--projection", action="store_true", help="Run optional MS-Human-700 quality gates offline")
     parser.add_argument("--verify", action="store_true", help="Verify an existing package and decode all videos")
     parser.add_argument("--resume-recording", action="store_true", help="Reuse sealed original scene recordings")
+    parser.add_argument("--v2", action="store_true", help="Build or verify the separate flagship v2 package")
     args = parser.parse_args()
     profile = Profile.load(args.profile)
-    storage = Storage(OUTPUT, profile)
+    if args.v2:
+        if V2_OUTPUT.resolve() != V2_OUTPUT or V2_OUTPUT.drive.upper() != "D:":
+            raise ValueError("Flagship v2 output must be on the designated physical D-drive path")
+        profile = replace(profile, output=str(V2_OUTPUT), package_bytes=3 * GIB // 2)
+    storage = Storage(V2_OUTPUT if args.v2 else OUTPUT, profile, enforce_output=not args.v2)
     if args.verify:
         manifest = json.loads(storage.path("recording_manifest.json").read_bytes())
         verify_manifest(storage.root, manifest)
+        count = 0
         for name, entry in manifest["artifacts"].items():
             if name.endswith(".mp4"):
                 verify_video(storage.path(name), entry["frame_count"], profile)
-        print("Verified artifact hashes and decoded all four videos.", flush=True)
+                count += 1
+        print(f"Verified artifact hashes and decoded {count} videos.", flush=True)
         return
     starts = perf_counter()
     if any(storage.files()) and not args.resume_recording:
         raise FileExistsError("Demo output already contains evidence; use a sealed recording with --resume-recording")
+    if args.v2:
+        rows, diagnostics = v2_recordings(storage, args.resume_recording)
+        for name in (*V2_NAMES, *diagnostics):
+            archive_stereo(storage, name)
+        if not storage.path("p14_guard_ik.json").exists():
+            storage.write("p14_guard_ik.json", json_bytes(guard_ik_sweep(storage, diagnostics[P14_PROBE])))
+        model = mj.MjModel.from_binary_path(str(storage.path("compiled_model.mjb")))
+        outputs = [scene_render(storage, name, row, model,
+                                reuse_video=args.resume_recording and storage.path(name + ".mp4").is_file())
+                   for name, row in zip(V2_NAMES, rows, strict=True)]
+        videos, pictures, terminals = zip(*outputs, strict=True)
+        probe_video, _, _ = scene_render(storage, P14_PROBE, diagnostics[P14_PROBE], model, reference=True,
+                                        reuse_video=args.resume_recording and storage.path(P14_PROBE + ".mp4").is_file())
+        finalize_v2(storage, rows, pictures, terminals, videos, diagnostics, probe_video)
+        print(f"Elapsed wall time {perf_counter()-starts:.1f} s", flush=True)
+        return
     outputs, stats, pictures, ends = [], [], [], []
     for name in NAMES:
         checkpoint = storage.path(name + ".evidence.json")

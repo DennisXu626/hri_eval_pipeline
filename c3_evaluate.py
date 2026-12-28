@@ -187,11 +187,15 @@ class PhysicsTrace:
                     first_forbidden_contact=self.first_forbidden_contact,
                     first_fixture_contact=self.first_fixture_contact)
 
-    def biomechanics_document(self, evaluator, expected_ms, score, *, parallel_safety=None):
+    def biomechanics_document(self, evaluator, expected_ms, score, *, parallel_safety=None,
+                              activation_series=False, window=None):
         """Compute optional evidence after scoring, using only copied solved samples."""
         if self._biomech_trace is None:
             raise ValueError("Biomechanical evidence was not enabled for this trace")
         physical = score.get("physical_safety") if score.get("scoring_version") == "c3_v2" else parallel_safety
+        if activation_series or window is not None:
+            return evaluator.evaluate(self._biomech_trace, expected_ms, physical,
+                                      activation_series=activation_series, window=window)
         return evaluator.evaluate(self._biomech_trace, expected_ms, physical)
 
 
