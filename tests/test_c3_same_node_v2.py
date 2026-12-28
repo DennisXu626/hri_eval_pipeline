@@ -55,6 +55,21 @@ class LauncherTests(unittest.TestCase):
         for forbidden in ("C3_", "scene", 'mount --bind "$worker"', 'mount --bind "$client"'):
             self.assertNotIn(forbidden, server)
 
+    def test_cuda_device_names_and_fail_closed_before_bind(self):
+        script = SCRIPT.read_text()
+        self.assertIn(
+            'for dev in /dev/nvidiactl /dev/nvidia-uvm \\\n'
+            '           "/dev/nvidia$SLURM_JOB_GPUS"; do\n'
+            '    [[ -c $dev ]] || {\n'
+            "        printf 'Missing required CUDA device: %s\\n' \"$dev\" >&2\n"
+            '        exit 76\n'
+            '    }\n'
+            'done\n'
+            'for dev in /dev/{null,zero,full,random,urandom} '
+            '/dev/nvidia{ctl,-uvm,-uvm-tools,-modeset,"$SLURM_JOB_GPUS"}; do\n',
+            script,
+        )
+
     def test_secret_handling_and_smoke_order(self):
         script = SCRIPT.read_text()
         self.assertNotRegex(script, r"(?im)^.*(?:\becho\b|\bprintf\b|\btee\b|set -x).*(?:secret|token)")

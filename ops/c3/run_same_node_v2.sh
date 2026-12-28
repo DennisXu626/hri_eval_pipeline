@@ -240,7 +240,14 @@ for item in /usr /bin /lib /lib64 /etc /sys/{bus,class,dev,devices,module} "$sha
     bind_ro "$item" "$root$item"
 done
 mount --bind /proc "$root/proc"
-for dev in /dev/{null,zero,full,random,urandom} /dev/nvidia{ctl,uvm,uvm-tools,modeset,"$SLURM_JOB_GPUS"}; do
+for dev in /dev/nvidiactl /dev/nvidia-uvm \
+           "/dev/nvidia$SLURM_JOB_GPUS"; do
+    [[ -c $dev ]] || {
+        printf 'Missing required CUDA device: %s\n' "$dev" >&2
+        exit 76
+    }
+done
+for dev in /dev/{null,zero,full,random,urandom} /dev/nvidia{ctl,-uvm,-uvm-tools,-modeset,"$SLURM_JOB_GPUS"}; do
     if [[ -c $dev ]]; then
         touch "$root$dev"
         mount --bind "$dev" "$root$dev"
