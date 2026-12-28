@@ -48,9 +48,9 @@ class PayloadIsolationTests(unittest.TestCase):
         self.assertEqual(set(v2.observations["robot"]["data"]), set(ROBOT_STATE_V2_FIELDS))
         self.assertEqual(len(v2.observations["robot"]["data"]["pad_wrenches"]), 10)
         self.assertEqual(legacy.observations["last_action"], v2.observations["last_action"])
-        self.assertEqual((budget["max_output_tokens"], budget["decision_output_tokens"]), (1024, 3072))
+        self.assertEqual((budget["max_output_tokens"], budget["decision_output_tokens"]), (2048, 6144))
         for payload in (request_payload(model, v2) for model in models.values()):
-            self.assertEqual(payload["max_output_tokens"], 1024)
+            self.assertEqual(payload["max_output_tokens"], 2048)
             self.assertNotIn('"joints"', packed(payload))
             self.assertIn(ROBOT_CONTEXT_V2, packed(payload))
             assert_public_payload(payload)

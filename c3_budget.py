@@ -12,6 +12,7 @@ import re
 
 MICRO = 1_000_000
 HARD_CAP = 20_500_000
+MAX_PROVIDER_OUTPUT = 2_048
 
 
 class BudgetStop(RuntimeError):
@@ -92,6 +93,7 @@ class _Accounting:
         self.cost = self.retries = 0
         self.models = {}
         self.roles = defaultdict(int)
+        self.parse_recoveries = defaultdict(int)
         self.episodes = defaultdict(lambda: [0, 0, 0])
         self.decisions = defaultdict(lambda: [0, 0, 0])
 
@@ -106,18 +108,20 @@ class _Accounting:
         self.cost += delta[2]
         self.roles[episode.rpartition("-")[2]] += delta[2]
         self.retries += prior is None and row["retry"]
+        self.parse_recoveries[episode] += prior is None and row.get("parse_recovery", False)
         self.active = key if row["event"] in ("reserve", "uncertain", "overrun") else None
 
 
 class BudgetLedger:
     def __init__(self, path, *, run_id, prices, ceiling=HARD_CAP, episode_inputs=64_000,
-                 episode_outputs=8_000, decision_inputs=16_384, decision_outputs=1_024,
-                 retry_limit=0, require_existing=False, roles=None, bindings=None):
+                 episode_outputs=9_700, decision_inputs=16_384, decision_outputs=6_144,
+                 retry_limit=0, max_parse_recoveries_per_episode=0, require_existing=False, roles=None,
+                 bindings=None):
         if (not _identifier(run_id) or type(ceiling) is not int or not 0 <= ceiling <= HARD_CAP
                 or any(not _identifier(name) for name in prices)
                 or any(type(n) is not int or n <= 0 for n in
                        (episode_inputs, episode_outputs, decision_inputs, decision_outputs))
-                or type(retry_limit) is not int or retry_limit < 0):
+                or any(type(n) is not int or n < 0 for n in (retry_limit, max_parse_recoveries_per_episode))):
             raise ValueError("Invalid ledger configuration")
         self.path = Path(path)
         self.lock = self.path.with_suffix(".lock")
@@ -125,11 +129,14 @@ class BudgetLedger:
         self.episode_limits = episode_inputs, episode_outputs
         self.decision_limits = decision_inputs, decision_outputs
         self.retry_limit = retry_limit
+        self.max_parse_recoveries_per_episode = max_parse_recoveries_per_episode
         self.header = dict(run_id=run_id, event="limits", ceiling=ceiling,
                            prices={name: [p.input_per_million, p.output_per_million]
                                    for name, p in prices.items()},
                            episode_limits=list(self.episode_limits),
                            decision_limits=list(self.decision_limits), retry_limit=retry_limit)
+        if max_parse_recoveries_per_episode:
+            self.header["max_parse_recoveries_per_episode"] = max_parse_recoveries_per_episode
         self.roles = {} if roles is None else dict(roles)
         self.bindings = {} if bindings is None else dict(bindings)
         if roles is not None:
@@ -191,16 +198,18 @@ class BudgetLedger:
             accounting = _Accounting()
             for row in entries:
                 if (type(row) is not dict or type(row.get("request")) is not list
-                        or row.keys() - {"response_sha256", "probe_identity"} !=
+                        or row.keys() - {"response_sha256", "probe_identity", "parse_recovery"} !=
                         {"request", "inputs", "outputs", "cost_micro", "event", "retry", "run_id"}):
                     raise ValueError
                 episode, model, decision, attempt = key = tuple(row["request"])
                 inputs, outputs, amount = row["inputs"], row["outputs"], row["cost_micro"]
                 event, retry = row["event"], row["retry"]
+                parse_recovery = row.get("parse_recovery", False)
                 if (row["run_id"] != self.run_id or not _identifier(episode) or model not in self.prices
                         or type(decision) is not int or decision < 0
                         or type(attempt) is not int or not 1 <= attempt <= 3
                         or type(retry) is not bool or type(amount) is not int
+                        or ("parse_recovery" in row and parse_recovery is not True)
                         or amount != self.prices[model].cost(inputs, outputs)
                         or ("response_sha256" in row and not re.fullmatch(r"[0-9a-f]{64}", row["response_sha256"]))
                         or ("probe_identity" in row and (event != "confirm" or "response_sha256" not in row
@@ -209,11 +218,12 @@ class BudgetLedger:
                 if event == "reserve":
                     if not inputs or not outputs or "response_sha256" in row:
                         raise ValueError
-                    self._check_reservation(requests, accounting, key, inputs, outputs, amount, retry)
+                    self._check_reservation(requests, accounting, key, inputs, outputs, amount, retry, parse_recovery)
                     prior = None
                 else:
                     prior = requests[key]
-                    if accounting.active != key or prior["event"] != "reserve" or retry != prior["retry"]:
+                    if (accounting.active != key or prior["event"] != "reserve" or retry != prior["retry"]
+                            or parse_recovery != prior.get("parse_recovery", False)):
                         raise ValueError
                     if event in ("confirm", "overrun"):
                         if (event == "overrun") != (inputs > prior["inputs"] or outputs > prior["outputs"]):
@@ -244,22 +254,26 @@ class BudgetLedger:
                     submissions=len(rows), unresolved=sum(r["event"] in ("reserve", "uncertain") for r in rows),
                     overruns=sum(r["event"] == "overrun" for r in rows))
 
-    def reserve(self, episode, model, decision, attempt, inputs, outputs, *, retry=False):
+    def reserve(self, episode, model, decision, attempt, inputs, outputs, *, retry=False, parse_recovery=False):
         if (not _identifier(episode) or model not in self.prices
                 or type(decision) is not int or decision < 0 or type(attempt) is not int
                 or not 1 <= attempt <= 3 or type(inputs) is not int or inputs <= 0
-                or type(outputs) is not int or outputs <= 0 or type(retry) is not bool):
+                or type(outputs) is not int or outputs <= 0 or type(retry) is not bool
+                or type(parse_recovery) is not bool):
             raise ValueError("Invalid reservation")
         key = episode, model, decision, attempt
         amount = self.prices[model].cost(inputs, outputs)
         with exclusive(self.lock):
             requests, accounting = self._read(with_accounting=True)
-            self._check_reservation(requests, accounting, key, inputs, outputs, amount, retry)
-            self._append(dict(run_id=self.run_id, event="reserve", request=key,
-                              inputs=inputs, outputs=outputs, cost_micro=amount, retry=retry))
+            self._check_reservation(requests, accounting, key, inputs, outputs, amount, retry, parse_recovery)
+            row = dict(run_id=self.run_id, event="reserve", request=key,
+                       inputs=inputs, outputs=outputs, cost_micro=amount, retry=retry)
+            if parse_recovery:
+                row["parse_recovery"] = True
+            self._append(row)
         return key
 
-    def _check_reservation(self, requests, accounting, key, inputs, outputs, amount, retry):
+    def _check_reservation(self, requests, accounting, key, inputs, outputs, amount, retry, parse_recovery):
         episode, model, decision, attempt = key
         if self.roles:
             role = self._role(episode)
@@ -281,6 +295,13 @@ class BudgetLedger:
             raise BudgetStop("Campaign retry allowance exhausted")
         if accounting.models.get(episode, model) != model:
             raise BudgetStop("Episode model mismatch")
+        if parse_recovery:
+            previous = requests.get((episode, model, decision, attempt - 1), {})
+            if (not retry or previous.get("event") != "confirm" or "response_sha256" not in previous
+                    or previous.get("parse_recovery")):
+                raise BudgetStop("Invalid parse recovery sequence")
+            if accounting.parse_recoveries[episode] >= self.max_parse_recoveries_per_episode:
+                raise BudgetStop("Episode parse recovery allowance exhausted")
         episode_limits, decision_limits = self._token_limits(episode)
         for totals, limits in ((accounting.episodes[episode], episode_limits),
                                (accounting.decisions[episode, decision], decision_limits)):

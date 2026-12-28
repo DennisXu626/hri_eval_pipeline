@@ -10,7 +10,7 @@ $python = 'D:\HRI benchmark\runtime_b\venv\Scripts\python.exe'
 & $python -B -m pytest -p no:cacheprovider -q -s tests/test_c3_v2_counterfactual.py tests/test_c3_v2_integration.py tests/test_c3_v2_payload_isolation.py tests/test_c3_v2_resume.py tests/test_c3_v2_attestation.py
 ```
 
-The four tiers each allow 1,024 output tokens per request. The ledger allows 3,072 cumulative output tokens per decision across at most three attempts, within the 8,000-token episode limit and the cost ceiling. The 48-episode S0–S3 quote remains USD 18.72 because the episode token limits still determine the quote. The full 60-episode frozen v2 quote is USD 23.40 and exceeds the USD 20.50 per-campaign hard ceiling. A paid matrix requires a separately approved scope within that ceiling, a fresh version-matched provider receipt and host connectivity. Any outstanding historical Terra reservation requires reconciliation before a paid resume.
+The four tiers each allow 2,048 output tokens per request. The ledger allows 6,144 cumulative output tokens per decision across at most three attempts, within the 9,700-token episode limit. Parse recovery is limited to one retry per decision and three per episode. These retries count toward the shared 48-retry campaign allowance. The 48-episode S0–S3 quote is USD 20.046000, leaving room under the USD 20.50 hard ceiling for the USD 0.40 preflight allowance. The full 60-episode frozen v2 quote is USD 25.057500 and exceeds the hard ceiling. A paid matrix requires a separately approved scope within that ceiling, a fresh version-matched provider receipt and host connectivity. Any outstanding historical Terra reservation requires reconciliation before a paid resume.
 
 ## Observation and scoring
 

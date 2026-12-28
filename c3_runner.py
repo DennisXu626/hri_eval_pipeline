@@ -264,6 +264,7 @@ def _new_ledger(output, digest, prices, cap, budget, *, resume=False, **role_con
                         prices=prices, ceiling=cap,
                         episode_inputs=budget["episode_input_tokens"], episode_outputs=budget["episode_output_tokens"],
                         decision_inputs=budget["decision_input_tokens"], decision_outputs=budget["decision_output_tokens"],
+                        max_parse_recoveries_per_episode=budget["max_parse_recoveries_per_episode"],
                         retry_limit=budget["campaign_retry_attempts"], require_existing=resume, **role_config)
 
 

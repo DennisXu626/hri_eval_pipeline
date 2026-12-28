@@ -82,7 +82,7 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(second["exception_class"], "TimeoutError")
             self.assertEqual(ledger.totals()["unresolved"], 1)
             self.assertEqual(len(transport.requests), 2)
-            self.assertTrue(all(body["max_output_tokens"] == 1024 for _, body in transport.requests))
+            self.assertTrue(all(body["max_output_tokens"] == 2048 for _, body in transport.requests))
             for file in root.rglob("*"):
                 if file.is_file():
                     self.assertNotIn(secret.encode(), file.read_bytes())
@@ -92,7 +92,7 @@ class IntegrationTests(unittest.TestCase):
         name = "gpt-6.2-sol"
         secret = "fake-accounting-overrun-canary"
         reply = dict(model=name, status="incomplete", incomplete_details=dict(reason="max_output_tokens"),
-                     usage=dict(input_tokens=225, output_tokens=1025), output=[{"text": secret}])
+                     usage=dict(input_tokens=225, output_tokens=2049), output=[{"text": secret}])
         transport = MockProviderTransport([reply])
         with TemporaryDirectory(dir=ROOT) as directory, patch(
                 "c3_runner.make_platform", partial(make_platform, render=False)):
@@ -116,7 +116,7 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(checkpoint["metrics"]["provider_diagnostics"], metrics["provider_diagnostics"])
             totals = ledger.totals()
             self.assertEqual((totals["submissions"], totals["overruns"], totals["unresolved"]), (1, 1, 0))
-            self.assertEqual(totals["charged_micro"], prices[name].cost(225, 1025))
+            self.assertEqual(totals["charged_micro"], prices[name].cost(225, 2049))
             self.assertEqual(len(transport.requests), 1)
             for file in root.rglob("*"):
                 if file.is_file():

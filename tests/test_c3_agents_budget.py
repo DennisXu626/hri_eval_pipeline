@@ -1,4 +1,5 @@
 from dataclasses import replace
+from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
@@ -56,7 +57,8 @@ class AgentBudgetTests(unittest.TestCase):
 
     def ledger(self, **kwargs):
         settings = dict(ceiling=HARD_CAP, decision_inputs=40_000,
-                        decision_outputs=self.budget["decision_output_tokens"], retry_limit=10)
+                        decision_outputs=self.budget["decision_output_tokens"], retry_limit=10,
+                        max_parse_recoveries_per_episode=self.budget["max_parse_recoveries_per_episode"])
         settings.update(kwargs)
         return BudgetLedger(self.root / "ledger.jsonl", run_id="test", prices=self.prices, **settings)
 
@@ -87,9 +89,11 @@ class AgentBudgetTests(unittest.TestCase):
             self.assertEqual(body.pop("include"), ["reasoning.encrypted_content"])
         normalized = [{k: v for k, v in body.items() if k != "model"} for body in bodies]
         self.assertTrue(all(body == normalized[0] for body in normalized))
+        expected_schemas = tool_schemas()
+        expected_schemas["locate_object"]["properties"]["prompt"]["enum"] = list(PROMPTS.values())
         for tool in bodies[0]["tools"]:
             self.assertTrue(tool["strict"])
-            self.assertEqual(tool["parameters"], tool_schemas()[tool["name"]])
+            self.assertEqual(tool["parameters"], expected_schemas[tool["name"]])
         descriptions = {tool["name"]: tool["description"] for tool in bodies[0]["tools"]}
         for asset, prompt in PROMPTS.items():
             self.assertIn(f'{asset} = "{prompt}"', descriptions["locate_object"])
@@ -280,12 +284,19 @@ class AgentBudgetTests(unittest.TestCase):
                                       episode_inputs=self.budget["episode_input_tokens"],
                                       episode_outputs=self.budget["episode_output_tokens"],
                                       decision_inputs=self.budget["decision_input_tokens"],
-                                      decision_outputs=self.budget["decision_output_tokens"])
+                                      decision_outputs=self.budget["decision_output_tokens"],
+                                      retry_limit=self.budget["campaign_retry_attempts"],
+                                      max_parse_recoveries_per_episode=self.budget["max_parse_recoveries_per_episode"])
                 replies = []
-                for tool, args in steps:
+                for turn, (tool, args) in enumerate(steps):
+                    if turn in (0, 10, 20):
+                        reason = "other" if turn == 10 else "max_output_tokens"
+                        replies.append(dict(model=name, status="incomplete", incomplete_details=dict(reason=reason),
+                                            usage=dict(input_tokens=100, output_tokens=400 if turn == 10 else 2048),
+                                            output=[]))
                     reply = response(name, tool=tool, arguments=packed(args))
                     # A replay of the ledger's reservation rules under fixed mocked usage.
-                    reply["usage"] = dict(input_tokens=1650, output_tokens=100)
+                    reply["usage"] = dict(input_tokens=1600, output_tokens=100)
                     if profile.reasoning:
                         reply["output"].insert(0, dict(type="reasoning", id="rs_replay", encrypted_content="A" * 512))
                     replies.append(reply)
@@ -294,12 +305,12 @@ class AgentBudgetTests(unittest.TestCase):
                 for turn, result in enumerate(results):
                     call = agent.decide(turn)
                     agent.record(call, result)
-                self.assertEqual(ledger.totals()["submissions"], 32)
+                self.assertEqual(ledger.totals()["submissions"], 35)
                 self.assertEqual(ledger.totals()["overruns"], 0)
-                self.assertEqual(len(wire.requests), 32)
+                self.assertEqual(len(wire.requests), 35)
                 last = wire.requests[-1][1]
-                self.assertEqual(observation_summary(last)["remaining"]["episode_input_tokens"], 12_850)
-                self.assertLessEqual(input_bound(last, agent.context.image), 12_850)
+                self.assertEqual(observation_summary(last)["remaining"]["episode_input_tokens"], 14_100)
+                self.assertLessEqual(input_bound(last, agent.context.image), 14_100)
                 assert_public_payload(last)
 
     def test_native_single_tool_and_followup(self):
@@ -369,17 +380,62 @@ class AgentBudgetTests(unittest.TestCase):
                     parse_single(reply, "responses", "1")
                 self.assertEqual(caught.exception.reason, reason)
 
-    def test_malformed_recovery_once_and_charged(self):
+    def test_parse_recovery_resets_per_decision_and_caps_episode(self):
         ledger = self.ledger()
-        transport = MockProviderTransport([response(count=2), response(), response(count=0)])
+        good = response()
+        truncated = dict(good, status="incomplete", incomplete_details=dict(reason="max_output_tokens"),
+                         usage=dict(input_tokens=100, output_tokens=2048), output=[])
+        other = dict(good, status="incomplete", incomplete_details=dict(reason="arbitrary-provider-text"))
+        bad_prompt = response(tool="locate_object", arguments='{"asset":"fork_v1","prompt":"a fork"}')
+        replies = [truncated, good, other, good, bad_prompt, good, response(count=0)]
+        transport = MockProviderTransport(replies)
         agent = OpenAIC3Agent(self.models["gpt-4o"], transport, ledger, "episode")
-        self.assertEqual(agent.decide(0).tool, "get_robot_state")
-        self.assertIn("exactly one valid tool call", packed(transport.requests[1]))
-        self.assertEqual(ledger.totals()["charged_micro"], 900)
+        diagnostics = []
+        for turn in range(3):
+            self.assertEqual(agent.decide(turn, diagnostics=diagnostics).tool, "get_robot_state")
+        self.assertEqual([row["reason"] for row in diagnostics],
+                         ["response_status", "response_status", "prompt_asset_mismatch"])
+        self.assertEqual([row.get("incomplete_reason") for row in diagnostics],
+                         ["max_output_tokens", "other", None])
+        # Reopening the ledger and agent cannot replenish the episode allowance.
+        ledger = self.ledger(require_existing=True)
+        agent = OpenAIC3Agent(self.models["gpt-4o"], transport, ledger, "episode")
         with self.assertRaisesRegex(ProviderFailure, "malformed"):
-            agent.decide(1)
+            agent.decide(3)
+        self.assertEqual(len(transport.requests), len(replies))
+        self.assertEqual(["response_format_reminder" in observation_summary(body)
+                          for _, body in transport.requests], [False, True] * 3 + [False])
+        rows = list(ledger.requests().values())
+        for row, reply in zip(rows, replies, strict=True):
+            self.assertEqual(row["event"], "confirm")
+            self.assertEqual(row.get("parse_recovery", False), row["retry"])
+            self.assertEqual(row["response_sha256"], sha256(packed(reply).encode()).hexdigest())
+        price = self.prices["gpt-4o"]
+        self.assertEqual(ledger.totals()["charged_micro"], price.cost(100, 2048) + 6 * price.cost(100, 20))
+        with self.assertRaisesRegex(BudgetStop, "Episode parse recovery allowance exhausted"):
+            ledger.reserve("episode", "gpt-4o", 3, 2, 100, 2048, retry=True, parse_recovery=True)
+
+    def test_parse_recovery_cannot_repeat_in_one_decision(self):
+        ledger = self.ledger()
+        incomplete = dict(response(), status="incomplete")
+        transport = MockProviderTransport([incomplete, incomplete])
+        agent = OpenAIC3Agent(self.models["gpt-4o"], transport, ledger, "episode")
+        with self.assertRaisesRegex(ProviderFailure, "malformed"):
+            agent.decide(0)
+        self.assertEqual(len(transport.requests), 2)
+        with self.assertRaisesRegex(BudgetStop, "Invalid parse recovery sequence"):
+            ledger.reserve("episode", "gpt-4o", 0, 3, 100, 2048, retry=True, parse_recovery=True)
+
+    def test_parse_recovery_shares_global_retry_limit_with_transport_retries(self):
+        ledger = self.ledger(retry_limit=1)
+        transport = MockProviderTransport([ProviderFailure("rate_limit"), response(), response(count=0)])
+        agent = OpenAIC3Agent(self.models["gpt-4o"], transport, ledger, "other-episode", wait=Mock())
+        self.assertEqual(agent.decide(0).tool, "get_robot_state")
+        agent = OpenAIC3Agent(self.models["gpt-4o"], transport, ledger, "episode")
+        with self.assertRaisesRegex(BudgetStop, "Campaign retry allowance exhausted"):
+            agent.decide(0)
         self.assertEqual(len(transport.requests), 3)
-        self.assertEqual(ledger.totals()["charged_micro"], 1350)
+        self.assertEqual(ledger.totals()["submissions"], 3)
 
     def test_429_5xx_then_success_and_circuit_breaker(self):
         ledger = self.ledger()
@@ -487,7 +543,7 @@ class AgentBudgetTests(unittest.TestCase):
         output = self.root / "dry"
         self.assertEqual(main(["--mode", "dry-run", "--output-dir", str(output)]), 0)
         report = json.loads((output / "results.json").read_text())
-        self.assertEqual((report["planned"], report["quote_micro"]), (48, 18_720_000))
+        self.assertEqual((report["planned"], report["quote_micro"]), (48, 20_046_000))
         self.assertEqual(report["budget"]["submissions"], 0)
         self.assertTrue((output / "SUMMARY.md").is_file())
         test_dir = self.root / "ci"
@@ -736,7 +792,7 @@ class AgentBudgetTests(unittest.TestCase):
         canary = "offline-fake-secret-in-rejected-reply"
         bad_prompt = response(tool="locate_object", arguments=packed(dict(asset="fork_v1", prompt=canary)))
         bad_call = response(tool=canary, arguments=canary)
-        wire = MockProviderTransport([dict(data=[dict(id=name)]), response(), bad_prompt, response(), bad_call])
+        wire = MockProviderTransport([dict(data=[dict(id=name)]), response(), bad_prompt, response(), bad_call, bad_call])
         args = SimpleNamespace(max_micro=HARD_CAP, confirm_micro=400_000, output_dir=self.root)
         self.assertFalse(preflight(args, {name: self.models[name]}, {name: self.prices[name]}, self.budget,
                                    transport_factory=lambda: wire))
@@ -752,13 +808,14 @@ class AgentBudgetTests(unittest.TestCase):
             "text_tool": [],
             "image_tool": [dict(attempt=1, stage="parse", reason="prompt_asset_mismatch", tool_name="locate_object",
                                 exception_class="ProviderFailure", response_status="completed")],
-            "tool_result": [dict(attempt=1, stage="parse", reason="argument_schema",
-                                 exception_class="ProviderFailure", response_status="completed")],
+            "tool_result": [dict(attempt=attempt, stage="parse", reason="argument_schema",
+                                 exception_class="ProviderFailure", response_status="completed")
+                            for attempt in (1, 2)],
         })
-        self.assertEqual(len(wire.requests), 5)
-        self.assertEqual(receipt["spend_micro"], 1800)
+        self.assertEqual(len(wire.requests), 6)
+        self.assertEqual(receipt["spend_micro"], 2250)
         confirmed = [event for event in map(json.loads, raw_ledger.splitlines()) if event["event"] == "confirm"]
-        self.assertEqual([event["cost_micro"] for event in confirmed], [450] * 4)
+        self.assertEqual([event["cost_micro"] for event in confirmed], [450] * 5)
 
     def test_offline_preflight_reports_missing_native_continuation(self):
         name = "gpt-6.1-terra"

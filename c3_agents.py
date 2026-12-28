@@ -15,7 +15,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from PIL import Image
 
-from c3_budget import Price, UsageOverrun
+from c3_budget import MAX_PROVIDER_OUTPUT, Price, UsageOverrun
 from c3_client_results import ClientAtomicResult, ClientMotionResult, IKDiagnostics, ToolAllowance, VisionCapture
 from c3_contracts import (AtomicCall, AtomicResult, BaseMotionResult, HandResult, HumanHandResult,
                           MotionResult, ObjectResult, RGBDResult, RobotStateResult, WaitResult, tool_schemas)
@@ -87,6 +87,9 @@ def packed(value):
 def strict_tools(endpoint, *, context_schema=None):
     tools = []
     for (name, parameters), description in zip(tool_schemas().items(), DESCRIPTIONS, strict=True):
+        if name == "locate_object":
+            # Publish exact legal prompts while retaining the server's asset/prompt pair check.
+            parameters["properties"]["prompt"]["enum"] = list(PROMPTS.values())
         if name == "get_robot_state" and context_schema == ROBOT_CONTEXT_V2:
             description = STATE_V2_DESCRIPTION
         function = dict(name=name, description=description, parameters=parameters, strict=True)
@@ -229,7 +232,7 @@ class ModelProfile:
     reasoning: str | None = None
     endpoint: str = "responses"
     chat_fallback: bool = False
-    max_output: int = 1024
+    max_output: int = MAX_PROVIDER_OUTPUT
     snapshots: tuple[str, ...] = ()
     price: Price | None = None
 
@@ -238,7 +241,7 @@ class ModelProfile:
                 or self.endpoint not in ("responses", "chat")
                 or self.reasoning not in (None, "low")
                 or (self.reasoning and (self.endpoint == "chat" or self.chat_fallback))
-                or type(self.max_output) is not int or not 16 <= self.max_output <= 1024
+                or type(self.max_output) is not int or not 16 <= self.max_output <= MAX_PROVIDER_OUTPUT
                 or any(not re.fullmatch(re.escape(self.name) + r"-[0-9]{4}-[0-9]{2}-[0-9]{2}", item)
                        for item in self.snapshots)):
             raise ValueError("Unsupported model capability configuration")
@@ -540,7 +543,6 @@ class OpenAIC3Agent:
         self.context = PublicContext(context_schema)
         self.continuation = None
         self.endpoint = profile.endpoint
-        self.recovery_used = False
         self.resolved = resolved
 
     def record(self, call, result):
@@ -549,12 +551,13 @@ class OpenAIC3Agent:
     def decide(self, turn, previous=None, *, deadline=None, now=None, diagnostics=None, preflight_probe=False):
         report_failure = diagnostics if callable(diagnostics) else (
             diagnostics.append if diagnostics is not None else None)
-        recovery = False
+        recovery = parse_recovery = False
         self.circuit.check()
         for attempt in range(1, 4):
             if deadline is not None and now() >= deadline:
                 raise ProviderFailure("deadline")
-            used_inputs = sum(row["inputs"] for row in self.ledger.requests(self.episode).values())
+            episode_requests = self.ledger.requests(self.episode)
+            used_inputs = sum(row["inputs"] for row in episode_requests.values())
             payload = request_payload(self.profile, self.context, continuation=self.continuation,
                                       endpoint=self.endpoint, recovery=recovery,
                                       input_tokens_remaining=max(0, self.ledger.episode_limits[0] - used_inputs))
@@ -563,7 +566,9 @@ class OpenAIC3Agent:
             self.profile.verify_price(self.ledger.prices.get(self.profile.name))
             key = self.ledger.reserve(self.episode, self.profile.name, turn, attempt,
                                       input_bound(payload, self.context.image), self.profile.max_output,
-                                      retry=attempt > 1)
+                                      retry=attempt > 1, parse_recovery=parse_recovery)
+            # Only the submission triggered by the parse failure consumes this allowance.
+            parse_recovery = False
             failure = None
             try:
                 reply = self.transport(self.endpoint, payload)
@@ -644,10 +649,11 @@ class OpenAIC3Agent:
                     report_failure(exc.diagnostic(attempt=attempt, stage="parse", reply=reply,
                                                   endpoint=self.endpoint, http_status=http_status))
                 self.circuit.failures += 1
-                if self.recovery_used or attempt == 3:
+                recoveries = sum(row.get("parse_recovery", False) for row in episode_requests.values())
+                if recovery or attempt == 3 or recoveries >= self.ledger.max_parse_recoveries_per_episode:
                     raise
                 self.circuit.check()
-                self.recovery_used = recovery = True
+                recovery = parse_recovery = True
                 continue
             self.circuit.failures = 0
             return call
