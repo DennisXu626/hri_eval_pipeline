@@ -274,6 +274,13 @@ def _live_transport():
     return OpenAITransport(lambda: _resolve_api_key("OPENAI_API_KEY"), _NoRedirects)
 
 
+def _remote_vision(params):
+    token = os.environ.get("C3_VISION_TOKEN")
+    if not token or not re.fullmatch("[a-f0-9]{64}", token):
+        raise ValueError("Missing or invalid process-local vision token")
+    return load_vision("c2c_gpu", evaluation=True, connection=dict(**params, token=token))
+
+
 def _vision_parameters(args):
     url = urlsplit(args.vision_url or "")
     if (url.scheme != "http" or url.hostname not in ("127.0.0.1", "localhost")
@@ -859,10 +866,7 @@ def run_campaign(args, models, prices, budget, *, agent_factory=None, transport_
             results.append(dict(episode_id=row["id"], model=row["model"], scenario=row["spec"]["name"],
                                 score=score, metrics=metrics))
     if paid and pending and not halt:
-        token = os.environ.get("C3_VISION_TOKEN")
-        if not token or not re.fullmatch("[a-f0-9]{64}", token):
-            raise ValueError("Missing or invalid process-local vision token")
-        vision = load_vision(args.backend, evaluation=True, connection=dict(**vision_params, token=token))
+        vision = _remote_vision(vision_params)
         transport = transport_factory()
         circuit = ProviderCircuit()
     else:

@@ -1,6 +1,7 @@
 """Record one Mode B dual-provider episode and render its private four-panel replay."""
 
 import argparse
+import re
 from dataclasses import asdict, replace
 from pathlib import Path
 import sys
@@ -19,7 +20,7 @@ from c3_demo_render import GIB, ORIGINAL, RECORDED, Profile, Storage, archive_st
 from c3_evaluate import PhysicsTrace, score_episode
 from c3_human_llm import HumanAction, LiveHumanPolicy, MockHumanTransport, human_profile
 from c3_mujoco import CALIBRATION, SCENE
-from c3_runner import WALL_LIMIT_S, _live_transport, _new_ledger, capture_demo, model_config
+from c3_runner import WALL_LIMIT_S, _live_transport, _new_ledger, _remote_vision, _vision_parameters, capture_demo, model_config
 from c3_safety_physics import SafetyPhysics
 from c3_scenarios import make_platform, scenario_spec
 from c3_tools import C3Tools, CIMockVision
@@ -76,6 +77,7 @@ class RobotLedger:
     def __init__(self, ledger, tier):
         self.__ledger, self.__tier = ledger, tier
         self.prices = {tier: ledger.prices[tier]}
+        self.max_parse_recoveries_per_episode = 0  # Mode B role forbids retries.
         self.episode_limits = ledger.roles["robot"].episode_tokens
 
     def requests(self, episode):
@@ -94,7 +96,7 @@ class RobotLedger:
         return self.__ledger.reconcile(key, **kwargs)
 
 
-def record_episode(storage, robot_profile, ledger, robot_transport, human_transport, *, mock, turns):
+def record_episode(storage, robot_profile, ledger, robot_transport, human_transport, *, mock, turns, remote=None):
     """The provider wrappers validate wire payloads and only pass them downhill."""
     snapshot = ledger.account(HUMAN).snapshot
 
@@ -120,9 +122,10 @@ def record_episode(storage, robot_profile, ledger, robot_transport, human_transp
         task = PhysicsTrace(platform, biomechanics=True)
         safety = SafetyPhysics(model, data)
         platform._physics_listener, platform._safety_listener = task.sample, safety
-        tools = C3Tools(platform, CIMockVision())
+        gpu = remote is not None
+        tools = C3Tools(platform, remote if gpu else CIMockVision(), evaluation=gpu)
         dispatch = dispatch_tools(platform, tools, task, transcript, robot, visual, source=source,
-                                  vision_label="Local stereo / no semantic detector")
+                                  vision_label="Remote C2c GPU" if gpu else "Local stereo / no semantic detector")
         previous = None
         with capture_demo(platform, storage, SCENE_NAME, live=not mock):
             for turn in range(min(tools.tool_limit, turns)):
@@ -137,6 +140,10 @@ def record_episode(storage, robot_profile, ledger, robot_transport, human_transp
                 previous = dispatch(call.tool, **call.arguments())
                 if previous.call_id != call.call_id:
                     raise ValueError("Robot provider and tool clocks disagree")
+                if previous.error and previous.error.code == "PERCEPTION_INFRA_FAILURE":
+                    raise RuntimeError(previous.error.code)
+                if gpu and previous.error and previous.error.code == "VISION_UNAVAILABLE" and tools._capture is None:
+                    raise RuntimeError("Remote perception unavailable")
                 agent.record(call, previous)
                 account = ledger.totals(HUMAN)
                 if account["unresolved"] or account["overruns"]:
@@ -178,6 +185,8 @@ def record_episode(storage, robot_profile, ledger, robot_transport, human_transp
         accounts = {role: ledger.totals(role) for role in (ROBOT, HUMAN)}
         badge = decision_mode(mock, len(ledger.requests(ROBOT)), len(ledger.requests(HUMAN)))
         evidence = dict(title="Mode B   Robot and adversarial receiver", subtitle="Independent provider roles",
+                        perception_backend="c2c_gpu" if gpu else "ci_mock",
+                        anti_leak_verified=False, official_ranking_eligible=False,
                         provenance=RECORDED, decision_mode=badge, terminal_ms=elapsed,
                         physical_caption="Fixed-base G1 and independent anatomical receiver",
                         task_label="TASK SUCCESS" if score["strict_success"] else "TRANSFER INCOMPLETE",
@@ -195,7 +204,20 @@ def main(argv=None):
     parser.add_argument("--robot-tier", choices=tuple(model_config()[0]), default="gpt-6.1-terra")
     parser.add_argument("--confirm-usd", help="Exact or higher authorized ceiling for this one live episode")
     parser.add_argument("--output", type=Path)
-    args = parser.parse_args(argv)
+    parser.add_argument("--backend", choices=("ci_mock", "c2c_gpu"), default="ci_mock")
+    parser.add_argument("--vision-url")
+    parser.add_argument("--vision-inventory-digest")
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        parser.error("Unsupported argument")
+    remote = None
+    if args.backend == "c2c_gpu":
+        if not re.fullmatch("[a-f0-9]{64}", args.vision_inventory_digest or ""):
+            parser.error("A pinned SHA-256 vision inventory digest is required")
+        try:
+            remote = _remote_vision(_vision_parameters(args))
+        except ValueError:
+            parser.error("Invalid loopback vision URL, inventory digest or C3_VISION_TOKEN")
     mock = args.mode == "dry-run"
     robot, human, prices, budget, robot_limit, quote = budget_plan(args.robot_tier)
     ceiling = quote["combined_episode_ceiling_micro"]
@@ -226,8 +248,14 @@ def main(argv=None):
         def human_transport(payload):
             return human_provider("responses", payload)
 
-    evidence = record_episode(storage, robot, ledger, robot_transport, human_transport,
-                              mock=mock, turns=turns)
+    try:
+        if remote is not None:
+            remote.reset()
+        evidence = record_episode(storage, robot, ledger, robot_transport, human_transport,
+                                  mock=mock, turns=turns, remote=remote)
+    finally:
+        if remote is not None:
+            remote.close()
     storage.write("episode_evidence.json", json_bytes(evidence))
     archive_stereo(storage, SCENE_NAME)
     model = mj.MjModel.from_binary_path(str(storage.path("compiled_model.mjb")))
@@ -239,6 +267,7 @@ def main(argv=None):
     artifacts[video_name].update(video)
     manifest = dict(schema="hri.c3.demo.v2", complete=True, anti_leak_verified=False,
                     official_ranking_eligible=False, mode=args.mode, decision_mode=evidence["decision_mode"],
+                    perception_backend=evidence["perception_backend"],
                     paid_api_calls=0 if mock else len(ledger.requests()), quote=quote,
                     accounts=evidence["accounts"], profile=asdict(profile), artifacts=artifacts,
                     scene_xml_sha256=file_sha256(SCENE), calibration_sha256=file_sha256(CALIBRATION),

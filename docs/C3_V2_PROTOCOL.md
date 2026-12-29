@@ -10,7 +10,22 @@ $python = 'D:\HRI benchmark\runtime_b\venv\Scripts\python.exe'
 & $python -B -m pytest -p no:cacheprovider -q -s tests/test_c3_v2_counterfactual.py tests/test_c3_v2_integration.py tests/test_c3_v2_payload_isolation.py tests/test_c3_v2_resume.py tests/test_c3_v2_attestation.py
 ```
 
-The four tiers each allow 2,048 output tokens per request. The ledger allows 6,144 cumulative output tokens per decision across at most three attempts, within the 9,700-token episode limit. Parse recovery is limited to one retry per decision and three per episode. These retries count toward the shared 48-retry campaign allowance. The 48-episode S0–S3 quote is USD 20.046000, leaving room under the USD 20.50 hard ceiling for the USD 0.40 preflight allowance. The full 60-episode frozen v2 quote is USD 25.057500 and exceeds the hard ceiling. A paid matrix requires a separately approved scope within that ceiling, a fresh version-matched provider receipt and host connectivity. Any outstanding historical Terra reservation requires reconciliation before a paid resume.
+### Option B reservation and quote
+
+The ledger reserves the serialized input bound (including framing and image allowance) and 2,048 output tokens before submission. It replaces each reservation with confirmed usage. An ambiguous transport failure retains the reservation and blocks new submissions. The five historical early stops left only 8,280 to 13,020 input tokens, while even the smallest remaining output allowance was 6,939. The next input bound exhausted the old 64,000 limit.
+
+The episode allows 96,000 input and 17,664 output tokens. The offline replay charges 2,200 inputs per submission, 100 outputs per success and six full 2,048-output failures. Before the final normal turn, 14,600 inputs remain and cumulative output including the next reservation is 17,436. Larger actual usage can still stop early. Each decision retains 24,576 inputs and 6,144 outputs across at most three attempts. Only one parse retry is allowed per decision, six per episode and 96 retries shared across the campaign. Unknown incomplete reasons become `other`.
+
+| Tier | 12 robot episodes USD | Mode B single USD |
+|---|---:|---:|
+| gpt-4o | 4.999680 | 0.451200 |
+| gpt-6.1-terra | 2.499840 | 0.242880 |
+| gpt-6.2-sol | 4.999680 | 0.451200 |
+| gpt-6.3-astra | 19.998720 | 1.701120 |
+
+The 48-episode S0-S3 quote is USD 32.497920 before preflight. The full 60-episode frozen quote is USD 40.622400. Both exceed the unchanged USD 20.50 hard cap. Paid execution requires a separately authorized smaller scope and fresh version-matched receipt. Allow up to USD 0.40 for preflight. Keep historical uncertain spend reserved pending reconciliation and use fresh output directories.
+
+Mode B adds USD 0.034560 for the human role and retains zero retries. The default `--backend ci_mock` has no semantic detector. For a verified tunnel select `--backend c2c_gpu --vision-url http://127.0.0.1:8111 --vision-inventory-digest <pinned-sha256>` with process-local `C3_VISION_TOKEN` only. Both evidence files record the backend. GPU selection alone does not establish hardware identity. Both eligibility flags remain false.
 
 ## Observation and scoring
 

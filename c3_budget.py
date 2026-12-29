@@ -113,8 +113,8 @@ class _Accounting:
 
 
 class BudgetLedger:
-    def __init__(self, path, *, run_id, prices, ceiling=HARD_CAP, episode_inputs=64_000,
-                 episode_outputs=9_700, decision_inputs=16_384, decision_outputs=6_144,
+    def __init__(self, path, *, run_id, prices, ceiling=HARD_CAP, episode_inputs=96_000,
+                 episode_outputs=17_664, decision_inputs=16_384, decision_outputs=6_144,
                  retry_limit=0, max_parse_recoveries_per_episode=0, require_existing=False, roles=None,
                  bindings=None):
         if (not _identifier(run_id) or type(ceiling) is not int or not 0 <= ceiling <= HARD_CAP

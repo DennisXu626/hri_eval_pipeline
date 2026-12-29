@@ -2,7 +2,8 @@ import json
 from contextlib import nullcontext
 from dataclasses import replace
 from hashlib import sha256
-from io import BytesIO
+from io import BytesIO, StringIO
+from ops.c3 import render_dual_llm_demo as demo
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -154,11 +155,81 @@ class FlagshipDemoTests(unittest.TestCase):
         self.assertEqual(guarded["sharp"]["exposure_duration_ms"], 0)
         self.assertEqual(extension["sharp"]["first_unresolved"]["start_ms"], 20)
 
+    def test_mode_b_remote_requirements(self):
+        base = ["--mode", "dry-run", "--backend", "c2c_gpu"]
+        url = ["--vision-url", "http://localhost:8111"]
+        digest = ["--vision-inventory-digest", "a" * 64]
+        secret = "b" * 64
+        for args, token in ((url, secret), (digest, secret), (url + digest, ""),
+                            (url + digest, "bad"), (url + digest[:1] + ["bad"], secret),
+                            (url[:1] + ["http://example.org:8111"] + digest, secret),
+                            (url + digest + ["--vision-token", secret], secret)):
+            with (patch.dict("os.environ", {"C3_VISION_TOKEN": token}),
+                  patch("sys.stderr", new_callable=StringIO) as err,
+                  patch("c3_runner.VisionClient") as client, self.assertRaises(SystemExit)):
+                demo.main(base + args)
+            client.assert_not_called()
+            self.assertFalse(secret in err.getvalue())
+
+    def test_mode_b_remote_session(self):
+        secret = "b" * 64
+        self.assertEqual(budget_plan("gpt-6.3-astra")[-1]["combined_episode_ceiling_micro"], 1701120)
+        with (TemporaryDirectory(dir=ROOT) as tmp, patch.object(demo, "OUTPUT_ROOT", Path(tmp)),
+              patch.dict("os.environ", {"C3_VISION_TOKEN": secret}),
+              patch("sys.stdout", new_callable=StringIO) as out,
+              patch("c3_runner.VisionClient") as client, patch.object(demo, "Storage") as storage,
+              patch.object(demo, "_new_ledger"), patch.object(demo, "archive_stereo"),
+              patch.object(demo, "mj") as physics, patch.object(demo, "file_sha256", return_value="digest"),
+              patch.object(demo, "verify_manifest"), patch.object(demo, "scene_render", return_value=({}, None, None)),
+              patch.object(demo, "record_episode") as record):
+            physics.__version__ = "mock"
+            storage.return_value.files.return_value = [SimpleNamespace(
+                name=demo.SCENE_NAME + ".mp4", stat=lambda: SimpleNamespace(st_size=1))]
+            record.return_value = dict(perception_backend="c2c_gpu", accounts={}, decision_mode="MOCK DUAL-LLM")
+            demo.main(["--mode", "dry-run", "--backend", "c2c_gpu", "--vision-url", "http://localhost:8111",
+                       "--vision-inventory-digest", "a" * 64])
+        artifacts = {call.args[0]: json.loads(call.args[1]) for call in storage.return_value.write.call_args_list}
+        for file in ("episode_evidence.json", "recording_manifest.json"):
+            self.assertEqual(artifacts[file]["perception_backend"], "c2c_gpu")
+        self.assertEqual(client.call_args.kwargs["port"], 8111)
+        self.assertTrue(client.call_args.kwargs["token"] == secret)
+        self.assertIs(record.call_args.kwargs["remote"], client.return_value)
+        client.return_value.reset.assert_called_once_with()
+        client.return_value.close.assert_called_once_with()
+        self.assertFalse(secret in out.getvalue() + str(storage.mock_calls))
+
+    def test_mode_b_inference_digest_mismatch_aborts_recording(self):
+        from c3_vision_client import BACKEND, SCHEMA, VisionClient
+
+        client = VisionClient(8111, "b" * 64, "a" * 64)
+        robot, human, _ = mock_transports("gpt-6.1-terra")
+
+        def exchange(path, body):
+            reply = dict(schema=SCHEMA, backend=BACKEND, stereo_scale=.5, engine_digest=client.digest)
+            if path == "infer":
+                return dict(reply, engine_digest="c" * 64)
+            return dict(reply, session_id=body["session_id"], webp=False)
+
+        with (TemporaryDirectory(dir=ROOT) as tmp, patch.object(demo, "OUTPUT_ROOT", Path(tmp)),
+              patch.object(demo, "_remote_vision", return_value=client),
+              patch.object(client, "_exchange", side_effect=exchange) as rpc,
+              patch.object(demo, "mock_transports", return_value=(robot, human, 2)),
+              patch.object(demo, "model_file"), patch.object(demo, "capture_demo", return_value=nullcontext()),
+              patch("sys.stdout", new_callable=StringIO)):
+            with self.assertRaisesRegex(RuntimeError, "PERCEPTION_INFRA_FAILURE"):
+                demo.main(["--mode", "dry-run", "--backend", "c2c_gpu", "--vision-url", "http://localhost:8111",
+                           "--vision-inventory-digest", client.digest])
+            self.assertEqual(len(robot.requests), 1)
+            self.assertFalse((Path(tmp) / "mode_b_dry_run" / "recording_manifest.json").exists())
+            self.assertEqual([call.args[0] for call in rpc.call_args_list], ["session/reset", "infer", "session/close"])
+            self.assertIsNone(client.session)
+            self.assertEqual(client.failures, 0)
+
     def test_mode_b_distinct_wire_payloads_role_caps_and_mock_label(self):
         robot, human, prices, budget, role, quote = budget_plan("gpt-6.1-terra")
         self.assertEqual((quote["three_episode_human_ceiling_micro"], quote["human_allocation_micro"],
                           quote["robot_episode_ceiling_micro"], quote["combined_episode_ceiling_micro"]),
-                         (103680, 110000, 120000, 154560))
+                         (103680, 110000, 208320, 242880))
         robot_provider, human_provider, _ = mock_transports(robot.name)
         with TemporaryDirectory() as temp:
             ledger = _new_ledger(Path(temp), "mode_b_test", prices, quote["combined_episode_ceiling_micro"], budget,
@@ -174,6 +245,7 @@ class FlagshipDemoTests(unittest.TestCase):
             self.assertEqual({key[0] for key in ledger.requests()}, {ROBOT, HUMAN})
             self.assertEqual(evidence["accounts"][ROBOT]["submissions"], 9)
             self.assertEqual(evidence["accounts"][HUMAN]["submissions"], 1)
+            self.assertEqual(evidence["perception_backend"], "ci_mock")
             self.assertEqual(evidence["decision_mode"], "MOCK DUAL-LLM")
             self.assertEqual(decision_mode(False, 1, 1), "LIVE DUAL-LLM")
             self.assertEqual(decision_mode(False, 1, 0), "LIVE RECORDING INCOMPLETE")

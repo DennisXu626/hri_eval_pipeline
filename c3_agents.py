@@ -350,7 +350,9 @@ class ProviderFailure(RuntimeError):
                     "completed", "incomplete", "failed", "cancelled", "queued", "in_progress",
                     "tool_calls", "stop", "length", "content_filter", "function_call") else "other"
             if reason is not None:
-                row["incomplete_reason"] = reason if reason in ("max_output_tokens", "content_filter") else "other"
+                allowed = ("max_output_tokens", "max_messages", "content_filter", "steered",
+                           "reasoning_deadline_exceeded")
+                row["incomplete_reason"] = reason if type(reason) is str and reason in allowed else "other"
         return row
 
 

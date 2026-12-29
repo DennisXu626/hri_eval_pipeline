@@ -287,16 +287,18 @@ class AgentBudgetTests(unittest.TestCase):
                                       decision_outputs=self.budget["decision_output_tokens"],
                                       retry_limit=self.budget["campaign_retry_attempts"],
                                       max_parse_recoveries_per_episode=self.budget["max_parse_recoveries_per_episode"])
+                self.assertEqual(profile.max_output, 2048)
+                self.assertEqual(ledger.retry_limit, 96)
                 replies = []
                 for turn, (tool, args) in enumerate(steps):
-                    if turn in (0, 10, 20):
+                    if turn in (0, 5, 10, 15, 20, 25):
                         reason = "other" if turn == 10 else "max_output_tokens"
                         replies.append(dict(model=name, status="incomplete", incomplete_details=dict(reason=reason),
-                                            usage=dict(input_tokens=100, output_tokens=400 if turn == 10 else 2048),
+                                            usage=dict(input_tokens=2200, output_tokens=2048),
                                             output=[]))
                     reply = response(name, tool=tool, arguments=packed(args))
                     # A replay of the ledger's reservation rules under fixed mocked usage.
-                    reply["usage"] = dict(input_tokens=1600, output_tokens=100)
+                    reply["usage"] = dict(input_tokens=2200, output_tokens=100)
                     if profile.reasoning:
                         reply["output"].insert(0, dict(type="reasoning", id="rs_replay", encrypted_content="A" * 512))
                     replies.append(reply)
@@ -305,12 +307,13 @@ class AgentBudgetTests(unittest.TestCase):
                 for turn, result in enumerate(results):
                     call = agent.decide(turn)
                     agent.record(call, result)
-                self.assertEqual(ledger.totals()["submissions"], 35)
+                self.assertEqual(ledger.totals()["submissions"], 38)
                 self.assertEqual(ledger.totals()["overruns"], 0)
-                self.assertEqual(len(wire.requests), 35)
+                self.assertEqual(len(wire.requests), 38)
+                # 96,000 minus 31 successful turns and six failures at 2,200 each.
                 last = wire.requests[-1][1]
-                self.assertEqual(observation_summary(last)["remaining"]["episode_input_tokens"], 14_100)
-                self.assertLessEqual(input_bound(last, agent.context.image), 14_100)
+                self.assertEqual(observation_summary(last)["remaining"]["episode_input_tokens"], 14_600)
+                self.assertLessEqual(input_bound(last, agent.context.image), 14_600)
                 assert_public_payload(last)
 
     def test_native_single_tool_and_followup(self):
@@ -380,40 +383,50 @@ class AgentBudgetTests(unittest.TestCase):
                     parse_single(reply, "responses", "1")
                 self.assertEqual(caught.exception.reason, reason)
 
+    def test_incomplete_reason_allowlist(self):
+        for token in ("max_output_tokens", "max_messages", "content_filter", "steered",
+                      "reasoning_deadline_exceeded", ["invalid"], "unknown text"):
+            reply = dict(status="incomplete", incomplete_details=dict(reason=token))
+            row = ProviderFailure("malformed").diagnostic(stage="parse", reply=reply)
+            expected = "other" if token in (["invalid"], "unknown text") else token
+            self.assertEqual(row["incomplete_reason"], expected)
+
     def test_parse_recovery_resets_per_decision_and_caps_episode(self):
         ledger = self.ledger()
-        good = response()
+        name = "gpt-6.2-sol"
+        good = response(name)
         truncated = dict(good, status="incomplete", incomplete_details=dict(reason="max_output_tokens"),
                          usage=dict(input_tokens=100, output_tokens=2048), output=[])
         other = dict(good, status="incomplete", incomplete_details=dict(reason="arbitrary-provider-text"))
-        bad_prompt = response(tool="locate_object", arguments='{"asset":"fork_v1","prompt":"a fork"}')
-        replies = [truncated, good, other, good, bad_prompt, good, response(count=0)]
+        bad_prompt = response(name, tool="locate_object", arguments='{"asset":"fork_v1","prompt":"a fork"}')
+        replies = [truncated, good, other, good, bad_prompt, good] + [other, good] * 3 + [other]
         transport = MockProviderTransport(replies)
-        agent = OpenAIC3Agent(self.models["gpt-4o"], transport, ledger, "episode")
+        agent = OpenAIC3Agent(self.models[name], transport, ledger, "episode")
         diagnostics = []
-        for turn in range(3):
+        for turn in range(6):
             self.assertEqual(agent.decide(turn, diagnostics=diagnostics).tool, "get_robot_state")
         self.assertEqual([row["reason"] for row in diagnostics],
-                         ["response_status", "response_status", "prompt_asset_mismatch"])
+                         ["response_status", "response_status", "prompt_asset_mismatch"] + ["response_status"] * 3)
         self.assertEqual([row.get("incomplete_reason") for row in diagnostics],
-                         ["max_output_tokens", "other", None])
+                         ["max_output_tokens", "other", None] + ["other"] * 3)
+        self.assertNotIn("arbitrary-provider-text", packed(diagnostics))
         # Reopening the ledger and agent cannot replenish the episode allowance.
         ledger = self.ledger(require_existing=True)
-        agent = OpenAIC3Agent(self.models["gpt-4o"], transport, ledger, "episode")
+        agent = OpenAIC3Agent(self.models[name], transport, ledger, "episode")
         with self.assertRaisesRegex(ProviderFailure, "malformed"):
-            agent.decide(3)
+            agent.decide(6)
         self.assertEqual(len(transport.requests), len(replies))
         self.assertEqual(["response_format_reminder" in observation_summary(body)
-                          for _, body in transport.requests], [False, True] * 3 + [False])
+                          for _, body in transport.requests], [False, True] * 6 + [False])
         rows = list(ledger.requests().values())
         for row, reply in zip(rows, replies, strict=True):
             self.assertEqual(row["event"], "confirm")
             self.assertEqual(row.get("parse_recovery", False), row["retry"])
             self.assertEqual(row["response_sha256"], sha256(packed(reply).encode()).hexdigest())
-        price = self.prices["gpt-4o"]
-        self.assertEqual(ledger.totals()["charged_micro"], price.cost(100, 2048) + 6 * price.cost(100, 20))
+        price = self.prices[name]
+        self.assertEqual(ledger.totals()["charged_micro"], price.cost(100, 2048) + 12 * price.cost(100, 20))
         with self.assertRaisesRegex(BudgetStop, "Episode parse recovery allowance exhausted"):
-            ledger.reserve("episode", "gpt-4o", 3, 2, 100, 2048, retry=True, parse_recovery=True)
+            ledger.reserve("episode", name, 6, 2, 100, 2048, retry=True, parse_recovery=True)
 
     def test_parse_recovery_cannot_repeat_in_one_decision(self):
         ledger = self.ledger()
@@ -543,7 +556,7 @@ class AgentBudgetTests(unittest.TestCase):
         output = self.root / "dry"
         self.assertEqual(main(["--mode", "dry-run", "--output-dir", str(output)]), 0)
         report = json.loads((output / "results.json").read_text())
-        self.assertEqual((report["planned"], report["quote_micro"]), (48, 20_046_000))
+        self.assertEqual((report["planned"], report["quote_micro"]), (48, 32_497_920))
         self.assertEqual(report["budget"]["submissions"], 0)
         self.assertTrue((output / "SUMMARY.md").is_file())
         test_dir = self.root / "ci"
