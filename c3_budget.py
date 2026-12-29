@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 
 MICRO = 1_000_000
-HARD_CAP = 20_500_000
+HARD_CAP = 33_000_000
 MAX_PROVIDER_OUTPUT = 2_048
 
 

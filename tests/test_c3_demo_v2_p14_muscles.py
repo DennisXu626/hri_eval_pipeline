@@ -256,6 +256,28 @@ class FlagshipDemoTests(unittest.TestCase):
             assert_human_payload(payload, human.mock_snapshot)
             self.assertNotIn("get_robot_state", json.dumps(payload))
 
+    def test_mode_b_parse_recovery_and_terminal_failure(self):
+        robot, human, prices, budget, role, quote = budget_plan("gpt-6.1-terra")
+        provider, receiver, _ = mock_transports(robot.name)
+        replies = list(provider.responses)
+        bad = dict(replies[0], status="incomplete", usage=dict(input_tokens=600, output_tokens=1041))
+        provider.responses = iter([bad, *replies[:9], bad, bad])
+        with TemporaryDirectory(dir=ROOT) as temp, patch.object(demo, "model_file"), patch.object(
+                demo, "capture_demo", return_value=nullcontext()):
+            ledger = _new_ledger(Path(temp), "mode_b_test", prices, quote["combined_episode_ceiling_micro"], budget,
+                                 roles=dict(robot=role, human=human.role),
+                                 bindings={ROBOT: (robot.name, robot.name), HUMAN: (human.tier, human.mock_snapshot)})
+            self.assertEqual(RobotLedger(ledger, robot.name).max_parse_recoveries_per_episode, 6)
+            evidence = record_episode(None, robot, ledger, provider, receiver, mock=False, turns=10)
+            rows = ledger.requests(ROBOT)
+            self.assertEqual(len(rows), 12)
+            self.assertEqual([key[2:] for key, row in rows.items() if row.get("parse_recovery")], [(0, 2), (9, 2)])
+            self.assertTrue(all(row["event"] == "confirm" for row in rows.values()))
+            self.assertEqual(len(evidence["transcript"]), 9)
+            self.assertEqual(evidence["decision_mode"], "LIVE RECORDING INCOMPLETE")
+            self.assertEqual(evidence["score"]["outcome"], "PROVIDER_FAILURE")
+            self.assertTrue(evidence["physical"]["valid"])
+
     def test_frozen_worker_launchers_and_domains(self):
         self.assertIn("c3_demo_render", static_checks())
         self.assertEqual(DOMAIN_OF["c3_demo_render"], "PRIVATE_VISUALIZATION")

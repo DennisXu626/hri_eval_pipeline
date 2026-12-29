@@ -12,12 +12,12 @@ sys.path.insert(0, str(ROOT))
 
 import mujoco as mj
 
-from c3_agents import ROBOT_CONTEXT_V2, MockProviderTransport, OpenAIC3Agent, packed
+from c3_agents import ROBOT_CONTEXT_V2, MockProviderTransport, OpenAIC3Agent, ProviderFailure, packed
 from c3_audit import assert_human_payload, assert_public_payload
 from c3_biomech import Biomechanics
 from c3_budget import BudgetStop, RoleLimit, usd_to_micro
 from c3_demo_render import GIB, ORIGINAL, RECORDED, Profile, Storage, archive_stereo, file_sha256, json_bytes, verify_manifest
-from c3_evaluate import PhysicsTrace, score_episode
+from c3_evaluate import PhysicsTrace, physical_safety_diagnostics, score_episode
 from c3_human_llm import HumanAction, LiveHumanPolicy, MockHumanTransport, human_profile
 from c3_mujoco import CALIBRATION, SCENE
 from c3_runner import WALL_LIMIT_S, _live_transport, _new_ledger, _remote_vision, _vision_parameters, capture_demo, model_config
@@ -42,14 +42,15 @@ def budget_plan(tier):
     robot_cost = prices[tier].cost(*robot_tokens)
     human_cost = human.price.cost(*human.role.episode_tokens)
     robot_limit = RoleLimit(robot_cost, robot_tokens,
-                            (budget["decision_input_tokens"], budget["decision_output_tokens"]))
+                            (budget["decision_input_tokens"], budget["decision_output_tokens"]), retries=True)
     quote = dict(currency="USD", units="integer microdollars", robot_tier=tier,
                  robot_episode_ceiling_micro=robot_cost, human_episode_ceiling_micro=human_cost,
                  combined_episode_ceiling_micro=robot_cost + human_cost,
                  three_episode_robot_ceiling_micro=3 * robot_cost, three_episode_human_ceiling_micro=3 * human_cost,
                  human_allocation_micro=human.role.ceiling,
                  three_episode_allocated_ceiling_micro=3 * robot_cost + human.role.ceiling)
-    return robot, human, prices, dict(budget, campaign_retry_attempts=0), robot_limit, quote
+    budget = dict(budget, campaign_retry_attempts=budget["max_parse_recoveries_per_episode"])
+    return robot, human, prices, budget, robot_limit, quote
 
 
 def mock_transports(tier):
@@ -77,7 +78,7 @@ class RobotLedger:
     def __init__(self, ledger, tier):
         self.__ledger, self.__tier = ledger, tier
         self.prices = {tier: ledger.prices[tier]}
-        self.max_parse_recoveries_per_episode = 0  # Mode B role forbids retries.
+        self.max_parse_recoveries_per_episode = ledger.max_parse_recoveries_per_episode
         self.episode_limits = ledger.roles["robot"].episode_tokens
 
     def requests(self, episode):
@@ -88,6 +89,8 @@ class RobotLedger:
     def reserve(self, episode, tier, *args, **kwargs):
         if (episode, tier) != (ROBOT, self.__tier):
             raise ValueError("Foreign robot ledger account")
+        if kwargs.get("retry") and not kwargs.get("parse_recovery"):
+            raise BudgetStop("Mode B only permits parse recovery")
         return self.__ledger.reserve(episode, tier, *args, **kwargs)
 
     def reconcile(self, key, **kwargs):
@@ -137,6 +140,9 @@ def record_episode(storage, robot_profile, ledger, robot_transport, human_transp
                 except BudgetStop:
                     stop = "spend_budget"
                     break
+                except ProviderFailure:
+                    stop = "provider_failure"
+                    break
                 previous = dispatch(call.tool, **call.arguments())
                 if previous.call_id != call.call_id:
                     raise ValueError("Robot provider and tool clocks disagree")
@@ -169,6 +175,9 @@ def record_episode(storage, robot_profile, ledger, robot_transport, human_transp
         human.sort(key=lambda row: row["at_ms"])
         score = score_episode(task.samples, transcript, expected_ms=elapsed, weight_n=task.weight,
                               stop=stop, scoring_version="c3_v2", safety_trace=safety)
+        # Provider failure leaves the episode unscored. Render the recorded prefix only.
+        if score["outcome"] == "PROVIDER_FAILURE":
+            score["physical_safety"] = physical_safety_diagnostics(safety, task.samples, elapsed)
         physical = score["physical_safety"]
         if not physical.get("valid"):
             raise RuntimeError("Mode B has no valid solved M2b stream")
@@ -184,13 +193,16 @@ def record_episode(storage, robot_profile, ledger, robot_transport, human_transp
             projection = dict(biomechanics_backend="unavailable", reason=str(error))
         accounts = {role: ledger.totals(role) for role in (ROBOT, HUMAN)}
         badge = decision_mode(mock, len(ledger.requests(ROBOT)), len(ledger.requests(HUMAN)))
+        if not mock and stop in ("provider_failure", "spend_budget"):
+            badge = "LIVE RECORDING INCOMPLETE"
         evidence = dict(title="Mode B   Robot and adversarial receiver", subtitle="Independent provider roles",
                         perception_backend="c2c_gpu" if gpu else "ci_mock",
                         anti_leak_verified=False, official_ranking_eligible=False,
                         provenance=RECORDED, decision_mode=badge, terminal_ms=elapsed,
                         physical_caption="Fixed-base G1 and independent anatomical receiver",
                         task_label="TASK SUCCESS" if score["strict_success"] else "TRANSFER INCOMPLETE",
-                        semantic="PASS" if physical["semantic_diagnostics"]["orientation_rule_passed"] else "FAIL",
+                        semantic="N/A" if stop == "provider_failure" else (
+                            "PASS" if physical["semantic_diagnostics"]["orientation_rule_passed"] else "FAIL"),
                         activation_waveforms=True, projection=projection, proxy=proxy, score=score,
                         physical=physical, intervals=intervals, contacts=contacts, markers=markers,
                         geometry_names={}, robot=robot, human=human, transcript=transcript, visual=visual,

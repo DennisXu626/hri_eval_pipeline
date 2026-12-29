@@ -522,7 +522,8 @@ class AgentBudgetTests(unittest.TestCase):
         self.assertEqual([path for path, _ in wire.requests], ["responses", "chat"])
 
     def test_microdollars_reserve_reconcile_and_reject(self):
-        self.assertEqual(usd_to_micro("20.50"), 20_500_000)
+        self.assertEqual(usd_to_micro("33.00"), 33_000_000)
+        self.assertEqual(HARD_CAP, 33_000_000)
         self.assertEqual(Price(2_500_000, 10_000_000).cost(1, 1), 13)
         ledger = self.ledger(ceiling=25, episode_inputs=4, episode_outputs=4,
                              decision_inputs=3, decision_outputs=2)
@@ -539,7 +540,7 @@ class AgentBudgetTests(unittest.TestCase):
         with self.assertRaises(BudgetStop):
             ledger.reserve("y", "gpt-4o", 0, 1, 1, 1)
         with self.assertRaises(ValueError):
-            self.ledger(ceiling=20_500_001)
+            self.ledger(ceiling=33_000_001)
 
     def test_reserve_rejects_invalid_attempt_sequence_without_appending(self):
         ledger = self.ledger()

@@ -926,7 +926,7 @@ def _cli(argv):
     parser.add_argument("--models", nargs="+")
     parser.add_argument("--scenarios", nargs="+")
     parser.add_argument("--seeds", nargs="+")
-    parser.add_argument("--max-usd", default="20.50")
+    parser.add_argument("--max-usd", default="33.00")
     parser.add_argument("--confirm-spend-usd", default="0")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--preflight-report", type=Path)
@@ -942,7 +942,7 @@ def _cli(argv):
         args.max_micro = usd_to_micro(args.max_usd)
         args.confirm_micro = usd_to_micro(args.confirm_spend_usd)
         if args.max_micro > HARD_CAP:
-            raise ValueError("The hard ceiling is USD 20.50")
+            raise ValueError("The hard ceiling is USD 33.00")
         names = _selection(args.models, models)
         scenario_choices = SCENARIOS if args.human_mode == "legacy" else V2_SCENARIOS
         requested = args.scenarios

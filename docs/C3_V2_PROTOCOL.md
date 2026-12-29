@@ -23,7 +23,7 @@ The episode allows 96,000 input and 17,664 output tokens. The offline replay cha
 | gpt-6.2-sol | 4.999680 | 0.451200 |
 | gpt-6.3-astra | 19.998720 | 1.701120 |
 
-The 48-episode S0-S3 quote is USD 32.497920 before preflight. The full 60-episode frozen quote is USD 40.622400. Both exceed the unchanged USD 20.50 hard cap. Paid execution requires a separately authorized smaller scope and fresh version-matched receipt. Allow up to USD 0.40 for preflight. Keep historical uncertain spend reserved pending reconciliation and use fresh output directories.
+The approved Option B 48-episode S0-S3 quote is USD 32.497920 before preflight. With up to USD 0.40 for preflight, it fits the USD 33.00 hard cap. The full 60-episode frozen quote of USD 40.622400 exceeds the cap. Paid execution requires a fresh version-matched receipt. Keep historical uncertain spend reserved pending reconciliation and use fresh output directories.
 
 Mode B adds USD 0.034560 for the human role and retains zero retries. The default `--backend ci_mock` has no semantic detector. For a verified tunnel select `--backend c2c_gpu --vision-url http://127.0.0.1:8111 --vision-inventory-digest <pinned-sha256>` with process-local `C3_VISION_TOKEN` only. Both evidence files record the backend. GPU selection alone does not establish hardware identity. Both eligibility flags remain false.
 
